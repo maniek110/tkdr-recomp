@@ -7,7 +7,8 @@ on **OpenGL ES 3.0**, the on-screen pad provides touch controls, and controllers
 HIDAPI layers.
 
 The APK contains code only. Like every other build of this project, it ships no
-game data: it reads the user's own data from its app data folder on the device.
+game data: it reads the user's own data files (`image.bin` and `tekken_dr.iso`)
+from its app data folder on the device — see [Game data files on the device](#game-data-files-on-the-device).
 
 ## What is in here for Android
 
@@ -47,9 +48,40 @@ cd android && gradle assembleDebug
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
-Then put your own game files into the app's data directory
-(`/sdcard/Android/data/org.tkdr.recomp/files/`) and launch **tkdr**.
-Logs (including crashes) go to logcat: `adb logcat -s tkdr SDL`.
+### Game data files on the device
+
+The APK contains no game data. Before the first launch, two files of your own
+must be in the app's data directory **`/sdcard/Android/data/org.tkdr.recomp/files/`**:
+
+| File | What it is |
+|---|---|
+| `image.bin` | the generated data image from your own build output (`build/gen/image.bin`) |
+| `tekken_dr.iso` | your own disc image |
+
+```sh
+adb shell mkdir -p /sdcard/Android/data/org.tkdr.recomp/files
+adb push build/gen/image.bin /sdcard/Android/data/org.tkdr.recomp/files/image.bin
+adb push <your disc image>   /sdcard/Android/data/org.tkdr.recomp/files/tekken_dr.iso
+```
+
+The file names must be exactly these. The directory is the app's external
+files folder, so the files survive reinstalling the APK, but they are removed
+by "Clear storage" or uninstalling the app.
+
+Then launch **tkdr**. Logs go to logcat: `adb logcat -s tkdr SDL`.
+
+## Troubleshooting
+
+- **App closes right after opening** — almost always a missing data file. If
+  `image.bin` is not in the data directory above, the app exits at startup and
+  `adb logcat -s tkdr` shows `image.bin: No such file or directory`; if
+  `tekken_dr.iso` is missing it logs `tekken_dr.iso not found in the data
+  directory` and stops at the disc read. Push the two files (see above) and
+  start it again.
+- **No sound / app pauses when switched away** — expected: audio is suspended
+  while the app is in the background and resumes when it returns.
+- **Other crashes** — `adb logcat -s tkdr SDL` includes the native log and the
+  Android crash trace (`FATAL EXCEPTION` / `DEBUG`).
 
 ## Controls on Android
 
