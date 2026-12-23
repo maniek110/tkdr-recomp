@@ -230,4 +230,4 @@ void sceOpenPSIDGetOpenPSID(Ctx *c) {
     memset(host(ARG(0)), 0x42, 16);
     RET(0);
 }
-void sceWlanGetSwitchState(Ctx *c) { RET(0); }
+void sceWlanGetSwitchState(Ctx *c) { RET(1); }  // WLAN switch on (ad-hoc stack is emulated in net.c)

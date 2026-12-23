@@ -183,6 +183,48 @@ void sceMpegRingbufferDestruct(Ctx *c);
 void sceMpegRingbufferPut(Ctx *c);
 void sceMpegRingbufferQueryMemSize(Ctx *c);
 void sceMpegUnRegistStream(Ctx *c);
+void sceNetAdhocInit(Ctx *c);
+void sceNetAdhocMatchingCancelTarget(Ctx *c);
+void sceNetAdhocMatchingCreate(Ctx *c);
+void sceNetAdhocMatchingDelete(Ctx *c);
+void sceNetAdhocMatchingInit(Ctx *c);
+void sceNetAdhocMatchingSelectTarget(Ctx *c);
+void sceNetAdhocMatchingSetHelloOpt(Ctx *c);
+void sceNetAdhocMatchingStart(Ctx *c);
+void sceNetAdhocMatchingStop(Ctx *c);
+void sceNetAdhocMatchingTerm(Ctx *c);
+void sceNetAdhocPdpCreate(Ctx *c);
+void sceNetAdhocPdpDelete(Ctx *c);
+void sceNetAdhocPdpRecv(Ctx *c);
+void sceNetAdhocPdpSend(Ctx *c);
+void sceNetAdhocPtpAccept(Ctx *c);
+void sceNetAdhocPtpClose(Ctx *c);
+void sceNetAdhocPtpConnect(Ctx *c);
+void sceNetAdhocPtpFlush(Ctx *c);
+void sceNetAdhocPtpListen(Ctx *c);
+void sceNetAdhocPtpOpen(Ctx *c);
+void sceNetAdhocPtpRecv(Ctx *c);
+void sceNetAdhocPtpSend(Ctx *c);
+void sceNetAdhocTerm(Ctx *c);
+void sceNetAdhocctlAddHandler(Ctx *c);
+void sceNetAdhocctlConnect(Ctx *c);
+void sceNetAdhocctlDelHandler(Ctx *c);
+void sceNetAdhocctlDisconnect(Ctx *c);
+void sceNetAdhocctlGetPeerInfo(Ctx *c);
+void sceNetAdhocctlGetState(Ctx *c);
+void sceNetAdhocctlInit(Ctx *c);
+void sceNetAdhocctlTerm(Ctx *c);
+void sceNetApctlAddHandler(Ctx *c);
+void sceNetApctlDelHandler(Ctx *c);
+void sceNetApctlDisconnect(Ctx *c);
+void sceNetApctlInit(Ctx *c);
+void sceNetApctlTerm(Ctx *c);
+void sceNetFreeThreadinfo(Ctx *c);
+void sceNetGetLocalEtherAddr(Ctx *c);
+void sceNetInetInit(Ctx *c);
+void sceNetInetTerm(Ctx *c);
+void sceNetInit(Ctx *c);
+void sceNetTerm(Ctx *c);
 void sceOpenPSIDGetOpenPSID(Ctx *c);
 void scePowerRegisterCallback(Ctx *c);
 void sceRtcConvertUtcToLocalTime(Ctx *c);
@@ -403,6 +445,48 @@ const HleEntry g_hle_table[] = {
     {"sceMpegRingbufferPut", sceMpegRingbufferPut},
     {"sceMpegRingbufferQueryMemSize", sceMpegRingbufferQueryMemSize},
     {"sceMpegUnRegistStream", sceMpegUnRegistStream},
+    {"sceNetAdhocInit", sceNetAdhocInit},
+    {"sceNetAdhocMatchingCancelTarget", sceNetAdhocMatchingCancelTarget},
+    {"sceNetAdhocMatchingCreate", sceNetAdhocMatchingCreate},
+    {"sceNetAdhocMatchingDelete", sceNetAdhocMatchingDelete},
+    {"sceNetAdhocMatchingInit", sceNetAdhocMatchingInit},
+    {"sceNetAdhocMatchingSelectTarget", sceNetAdhocMatchingSelectTarget},
+    {"sceNetAdhocMatchingSetHelloOpt", sceNetAdhocMatchingSetHelloOpt},
+    {"sceNetAdhocMatchingStart", sceNetAdhocMatchingStart},
+    {"sceNetAdhocMatchingStop", sceNetAdhocMatchingStop},
+    {"sceNetAdhocMatchingTerm", sceNetAdhocMatchingTerm},
+    {"sceNetAdhocPdpCreate", sceNetAdhocPdpCreate},
+    {"sceNetAdhocPdpDelete", sceNetAdhocPdpDelete},
+    {"sceNetAdhocPdpRecv", sceNetAdhocPdpRecv},
+    {"sceNetAdhocPdpSend", sceNetAdhocPdpSend},
+    {"sceNetAdhocPtpAccept", sceNetAdhocPtpAccept},
+    {"sceNetAdhocPtpClose", sceNetAdhocPtpClose},
+    {"sceNetAdhocPtpConnect", sceNetAdhocPtpConnect},
+    {"sceNetAdhocPtpFlush", sceNetAdhocPtpFlush},
+    {"sceNetAdhocPtpListen", sceNetAdhocPtpListen},
+    {"sceNetAdhocPtpOpen", sceNetAdhocPtpOpen},
+    {"sceNetAdhocPtpRecv", sceNetAdhocPtpRecv},
+    {"sceNetAdhocPtpSend", sceNetAdhocPtpSend},
+    {"sceNetAdhocTerm", sceNetAdhocTerm},
+    {"sceNetAdhocctlAddHandler", sceNetAdhocctlAddHandler},
+    {"sceNetAdhocctlConnect", sceNetAdhocctlConnect},
+    {"sceNetAdhocctlDelHandler", sceNetAdhocctlDelHandler},
+    {"sceNetAdhocctlDisconnect", sceNetAdhocctlDisconnect},
+    {"sceNetAdhocctlGetPeerInfo", sceNetAdhocctlGetPeerInfo},
+    {"sceNetAdhocctlGetState", sceNetAdhocctlGetState},
+    {"sceNetAdhocctlInit", sceNetAdhocctlInit},
+    {"sceNetAdhocctlTerm", sceNetAdhocctlTerm},
+    {"sceNetApctlAddHandler", sceNetApctlAddHandler},
+    {"sceNetApctlDelHandler", sceNetApctlDelHandler},
+    {"sceNetApctlDisconnect", sceNetApctlDisconnect},
+    {"sceNetApctlInit", sceNetApctlInit},
+    {"sceNetApctlTerm", sceNetApctlTerm},
+    {"sceNetFreeThreadinfo", sceNetFreeThreadinfo},
+    {"sceNetGetLocalEtherAddr", sceNetGetLocalEtherAddr},
+    {"sceNetInetInit", sceNetInetInit},
+    {"sceNetInetTerm", sceNetInetTerm},
+    {"sceNetInit", sceNetInit},
+    {"sceNetTerm", sceNetTerm},
     {"sceOpenPSIDGetOpenPSID", sceOpenPSIDGetOpenPSID},
     {"scePowerRegisterCallback", scePowerRegisterCallback},
     {"sceRtcConvertUtcToLocalTime", sceRtcConvertUtcToLocalTime},
@@ -440,4 +524,4 @@ const HleEntry g_hle_table[] = {
     {"sceUtilityUnloadNetModule", sceUtilityUnloadNetModule},
     {"sceWlanGetSwitchState", sceWlanGetSwitchState},
 };
-const unsigned g_hle_table_count = 218;
+const unsigned g_hle_table_count = 260;

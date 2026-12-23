@@ -50,5 +50,9 @@ void sched_boot(Ctx *boot_ctx);
 void sched_check_events(void);  // timeouts/vblank; may switch threads
 void sched_wake_idle(void);     // from host threads: an event a guest thread may wait for
 Ctx *sched_current_ctx(void);
+// ge.c: deferred guest calls; fn(a0..a4) runs in interrupt context with a0..a4 in r4..r8
+void hle_queue_callback(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4);
+void hle_queue_callback_sched(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4);
+void net_poll_events(void);  // net.c: ad-hoc events that became due (called by the scheduler)
 void thread_delay(Ctx *c, uint64_t usec, int allow_cb);
 void hle_wait_vblank(Ctx *c, int allow_cb);

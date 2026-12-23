@@ -40,22 +40,44 @@ static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_work = PTHREAD_COND_INITIALIZER;
 static uint64_t g_next_seq;
 
-// Pending guest callbacks raised by the GPU thread
+// Pending guest callbacks raised by the GPU thread, or queued by HLE code
+// (hle_queue_callback: ad-hoc event handlers and the like)
 #define MAX_INTR 64
-static struct { uint32_t fn, a0, a1; } g_intr[MAX_INTR];
+static struct { uint32_t fn, a0, a1, a2, a3, a4; } g_intr[MAX_INTR];
 static int g_intr_n;
 
-static void raise_interrupt(uint32_t fn, uint32_t a0, uint32_t a1) {
+static void queue_interrupt(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4,
+                            int wake) {
     if (!fn) return;
     pthread_mutex_lock(&g_lock);
     if (g_intr_n < MAX_INTR) {
         g_intr[g_intr_n].fn = fn;
         g_intr[g_intr_n].a0 = a0;
         g_intr[g_intr_n].a1 = a1;
+        g_intr[g_intr_n].a2 = a2;
+        g_intr[g_intr_n].a3 = a3;
+        g_intr[g_intr_n].a4 = a4;
         g_intr_n++;
     }
     pthread_mutex_unlock(&g_lock);
-    sched_wake_idle();  // the callbacks run on a guest thread
+    if (wake) sched_wake_idle();  // the callbacks run on a guest thread
+}
+
+// From HLE code on a guest thread outside the scheduler: run guest function
+// fn(a0..a4) (passed in r4..r8) on a guest thread at the next scheduler pass,
+// in interrupt context.
+void hle_queue_callback(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4) {
+    queue_interrupt(fn, a0, a1, a2, a3, a4, 1);
+}
+
+// Same, but called from the scheduler itself (which already holds the big
+// lock: sched_wake_idle() would deadlock there).
+void hle_queue_callback_sched(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t a4) {
+    queue_interrupt(fn, a0, a1, a2, a3, a4, 0);
+}
+
+static void raise_interrupt(uint32_t fn, uint32_t a0, uint32_t a1, uint32_t a2) {
+    queue_interrupt(fn, a0, a1, a2, 0, 0, 1);
 }
 
 void hle_intr_enter(void);
@@ -71,12 +93,16 @@ int gpu_run_interrupts(Ctx *c) {
             pthread_mutex_unlock(&g_lock);
             return ran;
         }
-        uint32_t fn = g_intr[0].fn, a0 = g_intr[0].a0, a1 = g_intr[0].a1;
+        uint32_t fn = g_intr[0].fn, a0 = g_intr[0].a0, a1 = g_intr[0].a1, a2 = g_intr[0].a2, a3 = g_intr[0].a3,
+                 a4 = g_intr[0].a4;
         memmove(&g_intr[0], &g_intr[1], sizeof g_intr[0] * (size_t)(--g_intr_n));
         pthread_mutex_unlock(&g_lock);
         Ctx tmp = *c;  // run below the thread's stack, as an interrupt would
         tmp.r[4] = a0;
         tmp.r[5] = a1;
+        tmp.r[6] = a2;
+        tmp.r[7] = a3;
+        tmp.r[8] = a4;
         tmp.r[29] = (c->r[29] - 0x800) & ~15u;
         tmp.r[31] = 0;
         hle_intr_enter();
@@ -129,7 +155,7 @@ static int run_list(GeList *l) {
             l->pc += 4;
             uint32_t behaviour = (data >> 16) & 0xFF;
             if (behaviour >= 1 && behaviour <= 3)  // handler signals
-                raise_interrupt(g_cb_signal, data & 0xFFFF, g_cb_signal_arg);
+                raise_interrupt(g_cb_signal, data & 0xFFFF, g_cb_signal_arg, 0);
             else if (behaviour == 0x10)  // jump
                 l->pc = (((data & 0xFFFF) << 16) | (next & 0xFFFF)) & ~3u;
             else if (behaviour == 0x11) {  // call
@@ -147,7 +173,7 @@ static int run_list(GeList *l) {
             continue;
         case GE_END:
             if ((mem_r32(here - 4) >> 24) == GE_FINISH) {
-                raise_interrupt(g_cb_finish, g_ge.cmd[GE_FINISH] & 0xFFFF, g_cb_finish_arg);
+                raise_interrupt(g_cb_finish, g_ge.cmd[GE_FINISH] & 0xFFFF, g_cb_finish_arg, 0);
                 return 1;
             }
             continue;  // an END without FINISH just continues

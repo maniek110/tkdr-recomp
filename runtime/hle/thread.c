@@ -261,7 +261,8 @@ void sched_wake_idle(void) {
 static void reschedule(Thread *self) {
     if (g_in_intr) return;
     for (;;) {
-        gpu_run_interrupts(&self->ctx);  // GE finish/signal callbacks
+        net_poll_events();               // ad-hoc events that became due (queues handler callbacks)
+        gpu_run_interrupts(&self->ctx);  // GE finish/signal callbacks and queued HLE callbacks
         events_locked();
         Thread *next = pick_next();
         if (next) {
