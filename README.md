@@ -1,4 +1,10 @@
-# tkdr-recomp
+# tkdr-recomp — Android version
+
+> **This is the Android version of tkdr-recomp** (fork of [gasparegas/tkdr-recomp](https://github.com/gasparegas/tkdr-recomp)):
+> the same runtime built for Android with SDL2 + OpenGL ES 3, on-screen touch controls (can be
+> switched on/off in the settings) and controller support (Bluetooth / USB gamepads).
+> Build, install and controls: **[README-ANDROID.md](README-ANDROID.md)**.
+> Everything below is the upstream documentation and applies to the native and browser builds.
 
 [![CI](https://github.com/gasparegas/tkdr-recomp/actions/workflows/ci.yml/badge.svg)](https://github.com/gasparegas/tkdr-recomp/actions/workflows/ci.yml)
 

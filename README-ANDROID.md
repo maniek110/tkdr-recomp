@@ -1,5 +1,6 @@
-# Android build
+# tkdr-recomp for Android
 
+**This repository is the Android version of [tkdr-recomp](https://github.com/gasparegas/tkdr-recomp).**
 The same runtime, built for Android with the NDK: SDL2 and the GPU renderer run
 on **OpenGL ES 3.0**, the on-screen pad provides touch controls, and controllers
 (Bluetooth / USB / built-in gamepads) are picked up through SDL's joystick and
