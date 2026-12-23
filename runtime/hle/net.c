@@ -444,7 +444,10 @@ void net_poll_events(void) {
         if (now >= m->next_hello_ms) {
             static const uint8_t bcast[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
             match_send(m, bcast, MP_HELLO, m->hello, m->hello_len);
-            m->next_hello_ms = now + 300;
+            int period = m->hello_delay / 1000;  // helloDelay is in microseconds
+            if (period < 300) period = 300;
+            if (period > 1000) period = 1000;
+            m->next_hello_ms = now + (uint64_t)period;
         }
     }
 }
