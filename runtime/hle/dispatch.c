@@ -1,6 +1,6 @@
 // Routes calls to imported stubs to their HLE implementation.
 #include <stdlib.h>
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
 #include <execinfo.h>
 #endif
 
@@ -34,7 +34,7 @@ void hle_call(Ctx *c, uint32_t idx) {
     HleFunc fn = g_resolved[idx];
     HLOG("%s(%08X, %08X, %08X, %08X) ra=%08X\n", e->name, c->r[4], c->r[5], c->r[6], c->r[7],
          c->r[31]);
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
     // HLE_BT=name: print the guest call chain (host frames are f_<address>)
     static const char *bt_name;
     static int bt_init;

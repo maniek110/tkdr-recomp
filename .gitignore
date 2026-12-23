@@ -13,3 +13,12 @@ __pycache__/
 build/
 .claude/
 third_party/ffmpeg/
+
+# Android (Gradle / AGP / NDK build outputs)
+android/.gradle/
+android/.idea/
+android/build/
+android/app/build/
+android/app/.cxx/
+android/local.properties
+*.iml

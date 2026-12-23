@@ -1,0 +1,60 @@
+plugins {
+    id 'com.android.application'
+}
+
+// Abis to build: default both phone (arm64-v8a) and the x86_64 emulator.
+// Build one at a time with: gradlew assembleDebug -Pabi=arm64-v8a
+def abis = project.hasProperty('abi') ? [project.property('abi')] : ['arm64-v8a', 'x86_64']
+
+android {
+    namespace 'org.tkdr.recomp'
+    compileSdk 35
+    ndkVersion '27.2.12479018'
+
+    defaultConfig {
+        applicationId 'org.tkdr.recomp'
+        minSdk 26          // Android 8.0, OpenGL ES 3.0
+        targetSdk 35
+        versionCode 1
+        versionName '0.1.0'
+        ndk {
+            abiFilters.addAll(abis)
+        }
+        externalNativeBuild {
+            cmake {
+                // the recompiled game (~14k functions) is far too slow unoptimised
+                arguments '-DCMAKE_BUILD_TYPE=Release',
+                          '-DCMAKE_C_FLAGS_RELEASE=-O2',
+                          '-DCMAKE_CXX_FLAGS_RELEASE=-O2'
+            }
+        }
+    }
+
+    externalNativeBuild {
+        cmake {
+            path '../../CMakeLists.txt'
+            version '3.22.1'
+        }
+    }
+
+    buildTypes {
+        release {
+            minifyEnabled false
+        }
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+
+    lint {
+        abortOnError false
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging false
+        }
+    }
+}

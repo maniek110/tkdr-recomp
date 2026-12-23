@@ -13,7 +13,7 @@
 #include "gpu/gpu.h"
 #include "hle/hle.h"
 
-#ifdef __EMSCRIPTEN__
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
 #include <GLES3/gl3.h>
 #elif defined(__APPLE__)
 #define GL_SILENCE_DEPRECATION
@@ -24,6 +24,7 @@
 
 extern uint32_t g_buttons;
 
+void touch_reset(void);
 void ui_init(SDL_Window *win, SDL_Renderer *ren, int gles);
 int ui_event(SDL_Event *e);
 uint32_t ui_input_mask(void);
@@ -62,6 +63,7 @@ static void audio_cb(void *ud, Uint8 *stream, int len) {
 static SDL_Window *win;
 static SDL_GLContext glc;  // GPU path
 static SDL_Renderer *ren;  // fallback path
+static SDL_AudioDeviceID g_audio_dev;
 static SDL_Texture *tex;
 static int tex_scale;  // size of `tex`: 480x272 times this
 static uint32_t frames, last;
@@ -70,7 +72,7 @@ void script_tick(void);
 
 int g_fps_game, g_fps_display;  // last second, for the F2 overlay
 
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
 // GL_RECORD_MP4=start:seconds:file.mp4: the whole window (game and overlays) as shown, encoded by ffmpeg
 // with the hardware encoder. Read back through a ring of pixel buffers, a few frames late, so the game
 // keeps its speed while recording.
@@ -128,11 +130,28 @@ static void record_mp4(int ww, int wh) {
 static void frame(void) {
     static uint32_t pixels[480 * 4 * 272 * 4];
     script_tick();
+#ifdef __ANDROID__
+    void ui_tick(void);
+    ui_tick();  // Back button set from the Android UI thread (runtime/ui/ui.cpp)
+#endif
     SDL_Event e;
     while (SDL_PollEvent(&e)) {
         if (e.type == SDL_QUIT) exit(0);
+#ifdef __ANDROID__
+        // app switched away / came back: the OS stops the audio device while paused
+        if (e.type == SDL_APP_WILLENTERBACKGROUND) {
+            if (g_audio_dev) SDL_PauseAudioDevice(g_audio_dev, 1);
+            touch_reset();
+            continue;
+        }
+        if (e.type == SDL_APP_DIDENTERFOREGROUND) {
+            if (g_audio_dev) SDL_PauseAudioDevice(g_audio_dev, 0);
+            last = SDL_GetTicks();
+            continue;
+        }
+#endif
         if (ui_event(&e)) continue;
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
         if (e.type == SDL_KEYDOWN && e.key.keysym.sym == SDLK_ESCAPE) exit(0);
 #endif
     }
@@ -167,7 +186,7 @@ static void frame(void) {
         }
         glViewport(0, 0, ww, wh);
         ui_draw();
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
         record_mp4(ww, wh);
 #endif
         SDL_GL_SwapWindow(win);
@@ -251,7 +270,9 @@ stats:
         g_fps_game = (int)(g_frames_presented - last_presented);
         g_fps_display = (int)frames;
         last_presented = g_frames_presented;
+#ifndef __ANDROID__
         SDL_SetWindowTitle(win, title);
+#endif
         if (getenv("FPS")) fprintf(stderr, "t=%d %s\n", (int)(hle_time_us() / 1000000), title);
         frames = 0;
         last = SDL_GetTicks();
@@ -279,10 +300,14 @@ void frontend_run(void) {
         return;
     }
     SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, "1");
+#ifdef __ANDROID__
+    // only real controllers (gamepads, sticks, hitboxes) - not the phone's accelerometer
+    SDL_SetHint(SDL_HINT_ACCELEROMETER_AS_JOYSTICK, "0");
+#endif
     if (getenv("UI_PREVIEW")) SDL_SetHint(SDL_HINT_VIDEODRIVER, "offscreen");
     int gles = 0;
-    if (!getenv("UI_PREVIEW") && !getenv("NO_GL")) {  // OpenGL ES 3 (WebGL 2) on the web, GL 3.3 core natively
-#ifdef __EMSCRIPTEN__
+    if (!getenv("UI_PREVIEW") && !getenv("NO_GL")) {  // OpenGL ES 3 (WebGL 2) on the web and on Android, GL 3.3 core natively
+#if defined(__EMSCRIPTEN__) || defined(__ANDROID__)
         gles = 1;
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 3);
@@ -294,10 +319,17 @@ void frontend_run(void) {
         SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 3);
 #endif
         SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+#ifdef __ANDROID__
+        // follow the device rotation (portrait: game on top, controls below; landscape: controls on the sides)
+        SDL_SetHint(SDL_HINT_ORIENTATIONS, "LandscapeLeft LandscapeRight Portrait PortraitUpsideDown");
+        win = SDL_CreateWindow("tkdr", 0, 0, 0, 0,
+                               SDL_WINDOW_FULLSCREEN_DESKTOP | SDL_WINDOW_OPENGL | SDL_WINDOW_RESIZABLE);
+#else
         // HIDDEN_WINDOW=1: GPU renderer without showing a window (tests with GL_SHOTS)
         win = SDL_CreateWindow("tkdr", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 960, 544,
                                SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | SDL_WINDOW_OPENGL |
                                    (getenv("HIDDEN_WINDOW") ? SDL_WINDOW_HIDDEN : 0));
+#endif
         if (win) glc = SDL_GL_CreateContext(win);
         if (glc) {
             SDL_GL_MakeCurrent(win, glc);
@@ -321,10 +353,10 @@ void frontend_run(void) {
     ui_init(win, ren, gles);
     gpu_glr_available(glc != NULL);
     SDL_AudioSpec want = {.freq = 44100, .format = AUDIO_S16SYS, .channels = 2, .samples = 1024, .callback = audio_cb};
-    SDL_AudioDeviceID dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
-    if (dev) SDL_PauseAudioDevice(dev, 0);
+    g_audio_dev = SDL_OpenAudioDevice(NULL, 0, &want, NULL, 0);
+    if (g_audio_dev) SDL_PauseAudioDevice(g_audio_dev, 0);
     last = SDL_GetTicks();
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
     // UI_PREVIEW=file.bmp: render game + settings overlay offscreen after a few seconds
     const char *preview = getenv("UI_PREVIEW");
     if (preview) {

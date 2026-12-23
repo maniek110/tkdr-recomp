@@ -1,10 +1,15 @@
 #include <stdio.h>
 #include <stdlib.h>
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
 #include <execinfo.h>
 #endif
 #include <signal.h>
 #include <unistd.h>
+#ifdef __ANDROID__
+#define SDL_MAIN_HANDLED  // keep main() as main; runtime/android/android_main.c exports SDL_main
+#include <SDL.h>
+#include <sys/stat.h>
+#endif
 
 #include "func_table.h"
 #include "gpu/gpu.h"
@@ -226,7 +231,7 @@ void check_saved(Ctx *c, const uint32_t *saved, uint32_t func, uint32_t at) {
     }
 }
 
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
 static void on_crash(int sig, siginfo_t *si, void *uc) {
     (void)uc;
     uintptr_t off = (uintptr_t)si->si_addr - (uintptr_t)g_mem;
@@ -253,14 +258,39 @@ static void load_image(const char *path) {
     }
 }
 
+#ifdef __ANDROID__
+// Android apps start with "/" as working directory, and everything the runtime
+// reads or writes (image.bin, the ISO, ms0/ save data and settings, textures/)
+// is relative to it. Use the app's external files directory, where the files
+// are put with `adb push` (see README-ANDROID.md):
+//   /sdcard/Android/data/<package>/files/
+static int android_data_dir(void) {
+    const char *dir = SDL_AndroidGetExternalStoragePath();
+    if (!dir || !*dir) {
+        fprintf(stderr, "android: no external files directory (state %d)\n", SDL_AndroidGetExternalStorageState());
+        return -1;
+    }
+    mkdir(dir, 0770);  // the system normally creates it; ignore EEXIST
+    if (chdir(dir) != 0) {
+        perror(dir);
+        return -1;
+    }
+    fprintf(stderr, "android: data directory %s\n", dir);
+    return 0;
+}
+#endif
+
 int main(int argc, char **argv) {
     g_mem = calloc(1, GUEST_MEM_SIZE);
-#ifndef __EMSCRIPTEN__
+#if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
     struct sigaction sa = {0};
     sa.sa_sigaction = on_crash;
     sa.sa_flags = SA_SIGINFO;
     sigaction(SIGSEGV, &sa, NULL);
     sigaction(SIGBUS, &sa, NULL);
+#endif
+#ifdef __ANDROID__
+    if (android_data_dir() != 0) return 1;
 #endif
 #ifdef __EMSCRIPTEN__
     (void)argc;
@@ -272,6 +302,13 @@ int main(int argc, char **argv) {
     load_image("image.bin");  // preloaded into the virtual FS; the ISO comes from the page
 #endif
     io_init(NULL, "ms0");
+#elif defined(__ANDROID__)
+    // no command line on Android: the files come from the app's data directory
+    (void)argc;
+    (void)argv;
+    load_image("image.bin");
+    io_init("tekken_dr.iso", "ms0");
+    if (!fopen("tekken_dr.iso", "rb")) fprintf(stderr, "android: tekken_dr.iso not found in the data directory\n");
 #else
     // GE_REPLAY=capture.bin [GE_REPLAY_ITERS=n] [GE_REPLAY_OUT=out.ppm]: draw a captured frame offline
     if (getenv("GE_REPLAY")) {

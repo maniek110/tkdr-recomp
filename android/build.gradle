@@ -1,0 +1,5 @@
+// Top-level build file. The app module builds libmain.so with CMake (NDK) and
+// links SDL2 (third_party/SDL) statically; see app/build.gradle and ../CMakeLists.txt.
+plugins {
+    id 'com.android.application' version '8.7.3' apply false
+}

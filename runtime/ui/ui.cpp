@@ -13,6 +13,7 @@
 
 static SDL_Renderer *g_ren;
 static SDL_Window *g_win;
+static float g_ui_scale = 1.f;  // Android: ImGui drawn at the screen's density
 static bool g_open;
 static int g_capture_action = -1;  // action waiting for an input to bind
 static bool g_capture_armed;  // wait until everything is released first
@@ -33,6 +34,16 @@ void ui_init(SDL_Window *win, SDL_Renderer *ren, int gles) {
     io.IniFilename = nullptr;
     ImGui::StyleColorsDark();
     ImGui::GetStyle().WindowRounding = 6.f;
+#ifdef __ANDROID__
+    // phones/tablets report their panel size in raw pixels: scale the overlay
+    // with the display density so the settings are readable and touchable
+    float ddpi = 0.f;
+    if (SDL_GetDisplayDPI(0, &ddpi, nullptr, nullptr) == 0 && ddpi > 0.f) g_ui_scale = ddpi / 160.f;
+    if (g_ui_scale < 1.f) g_ui_scale = 1.f;
+    if (g_ui_scale > 4.f) g_ui_scale = 4.f;
+    ImGui::GetStyle().ScaleAllSizes(g_ui_scale);
+    io.FontGlobalScale = g_ui_scale;
+#endif
     if (ren) {
         ImGui_ImplSDL2_InitForSDLRenderer(win, ren);
         ImGui_ImplSDLRenderer2_Init(ren);
@@ -51,8 +62,34 @@ void ui_set_open(int open) {
     touch_reset();
 }
 
+#ifdef __ANDROID__
+// Android Back button / gesture (TkdrActivity.onBackPressed in Java -> JNI):
+// sets a flag on the UI thread, applied on the next frame: open/close settings.
+static volatile int g_android_back;
+void ui_android_back(void) { g_android_back = 1; }
+void ui_tick(void) {
+    if (g_android_back) {
+        g_android_back = 0;
+        g_open = !g_open;
+        g_capture_action = -1;
+        touch_reset();
+    }
+}
+#endif
+
 // Returns 1 when the event belongs to the overlay.
 int ui_event(SDL_Event *e) {
+#ifdef __ANDROID__
+    // Back key (3-button navigation / keyboards) arrives as SDL_SCANCODE_AC_BACK;
+    // the gesture / system back goes through TkdrActivity.onBackPressed -> ui_android_back().
+    // Both toggle the settings panel instead of leaving the app.
+    if (e->type == SDL_KEYDOWN && !e->key.repeat && e->key.keysym.sym == SDLK_AC_BACK) {
+        g_open = !g_open;
+        g_capture_action = -1;
+        touch_reset();
+        return 1;
+    }
+#endif
 #ifndef __EMSCRIPTEN__  // (the page handles it in the browser)
     // full screen: F, F11 or Alt+Enter
     if (e->type == SDL_KEYDOWN && !e->key.repeat && !g_open &&
@@ -161,6 +198,16 @@ static void textures_tab() {
 }
 
 static void input_tab() {
+    // on-screen controls: Auto shows them after the first touch, On always, Off never
+    static const char *k_touch_modes[] = {"Auto (show on first touch)", "On", "Off"};
+    ImGui::TextUnformatted("On-screen controls");
+    if (ImGui::Combo("Touch controls", &g_touch_mode, k_touch_modes, 3)) {
+        touch_reset();
+        touch_save();
+    }
+    if (ImGui::SliderFloat("Touch opacity", &g_touch_opacity, 0.1f, 1.f, "%.2f")) touch_save();
+    ImGui::Separator();
+
     // device selection
     std::string label = "Any device";
     if (g_input.active_device == "keyboard") label = "Keyboard only";
@@ -181,9 +228,7 @@ static void input_tab() {
     if (ImGui::Combo("SOCD Left+Right", &lr, k_socd_names, 3)) g_input.socd_lr = (Socd)lr;
     if (ImGui::Combo("SOCD Up+Down", &ud, k_socd_names, 5)) g_input.socd_ud = (Socd)ud;
     ImGui::SliderInt("Stick deadzone", &g_input.axis_deadzone, 2000, 30000);
-    static const char *k_touch_modes[] = {"Auto (on first touch)", "Always", "Never"};
-    if (ImGui::Combo("Touch controls", &g_touch_mode, k_touch_modes, 3)) touch_save();
-    if (ImGui::SliderFloat("Touch opacity", &g_touch_opacity, 0.1f, 1.f, "%.2f")) touch_save();
+    if (ImGui::IsItemDeactivatedAfterEdit()) input_save();
 
     // live test: what the game would receive right now
     uint32_t mask = input_poll();
@@ -291,15 +336,22 @@ extern "C" void ui_draw(void) {
         dl->AddText(ImGui::GetFont(), fs, ImVec2(11, 10),
                     g_fps_game >= 55 ? IM_COL32(120, 255, 120, 255) : IM_COL32(255, 200, 80, 255), t);
     }
-    // fits small screens (phones) too
+    // fits small screens (phones) too; g_ui_scale is 1 on desktop, the display density on Android
     ImVec2 ds = ImGui::GetIO().DisplaySize;
-    float mw = ds.x - 16.f < 560.f ? ds.x - 16.f : 560.f, mh = ds.y - 16.f < 460.f ? ds.y - 16.f : 460.f;
+    float s = g_ui_scale, pad = 8.f * s;
+    float mw = ds.x - 2 * pad < 560.f * s ? ds.x - 2 * pad : 560.f * s;
+    float mh = ds.y - 2 * pad < 460.f * s ? ds.y - 2 * pad : 460.f * s;
     ImGui::SetNextWindowSize(ImVec2(mw, mh), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowPos(ImVec2(ds.x < 600.f ? 8.f : 20.f, ds.y < 500.f ? 8.f : 20.f), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowSizeConstraints(ImVec2(200.f, 150.f), ImVec2(ds.x - 8.f, ds.y - 8.f));
+    ImGui::SetNextWindowPos(ImVec2(ds.x < 600.f * s ? pad : 20.f * s, ds.y < 500.f * s ? pad : 20.f * s), ImGuiCond_FirstUseEver);
+    ImGui::SetNextWindowSizeConstraints(ImVec2(200.f * s, 150.f * s), ImVec2(ds.x - pad, ds.y - pad));
     if (g_open) touch_reset();  // fingers lifted over the menu never reached the controls
     if (g_open) {
-    if (ImGui::Begin("tkdr settings (F1)", &g_open)) {
+#ifdef __ANDROID__
+    const char *ui_title = "tkdr settings";
+#else
+    const char *ui_title = "tkdr settings (F1)";
+#endif
+    if (ImGui::Begin(ui_title, &g_open)) {
         if (ImGui::BeginTabBar("tabs")) {
             if (ImGui::BeginTabItem("Input", nullptr, preview_tab("Input"))) {
                 input_tab();
@@ -315,6 +367,10 @@ extern "C" void ui_draw(void) {
             }
             if (ImGui::BeginTabItem("About", nullptr, preview_tab("About"))) {
                 ImGui::TextWrapped("Static recompilation of Tekken: Dark Resurrection. Runs from your own dump only.");
+#ifdef __ANDROID__
+                ImGui::Spacing();
+                if (ImGui::Button("Exit game")) exit(0);
+#endif
                 ImGui::EndTabItem();
             }
             ImGui::EndTabBar();

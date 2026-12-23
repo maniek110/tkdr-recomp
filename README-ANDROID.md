@@ -1,0 +1,78 @@
+# Android build
+
+The same runtime, built for Android with the NDK: SDL2 and the GPU renderer run
+on **OpenGL ES 3.0**, the on-screen pad provides touch controls, and controllers
+(Bluetooth / USB / built-in gamepads) are picked up through SDL's joystick and
+HIDAPI layers.
+
+The APK contains code only. Like every other build of this project, it ships no
+game data: it reads the user's own data from its app data folder on the device.
+
+## What is in here for Android
+
+| Path | Purpose |
+|---|---|
+| `CMakeLists.txt` | `if(ANDROID)` branch: builds SDL2 from `third_party/SDL`, the runtime, the generated game code and ImGui as `libmain.so` |
+| `runtime/android/android_main.c` | `SDL_main` entry for SDLActivity, stdio -> logcat (tag `tkdr`), Back-button JNI hook |
+| `runtime/main.c` | Android uses the app's external files directory as working directory |
+| `runtime/frontend.c` | GLES 3.0 context, fullscreen window, orientation changes, pause/resume audio, desktop-only code excluded |
+| `runtime/ui/ui.cpp` | settings scaled to the display density, **On-screen controls** setting (Auto / On / Off), Back toggles settings, Exit button |
+| `android/` | Gradle project (AGP 8.7, `minSdk 26`), `TkdrActivity` (SDLActivity subclass), manifest |
+| `tools/build_ffmpeg_android.sh` | FFmpeg H.264 decoder for `arm64-v8a` and `x86_64` (NDK clang) |
+
+## Requirements (PC)
+
+- Android SDK, NDK r27 (`27.2.12479018`), CMake 3.22.1, platform `android-35`
+  (point `android/local.properties` at your SDK)
+- JDK 17 and Gradle 8.7+ (tested with 8.9)
+- Git Bash + `make` on Windows (for FFmpeg's `configure`)
+- The generated game code in `build/gen` from your own data, as for the other
+  targets (see the main `README.md`)
+
+## Build
+
+```sh
+# 1. FFmpeg H.264 decoder for Android (from Git Bash on Windows)
+ANDROID_NDK_ROOT=/path/to/ndk/27.2.12479018 sh tools/build_ffmpeg_android.sh
+
+# 2. the APK (both ABIs; or add -Pabi=arm64-v8a for phone only)
+cd android && gradle assembleDebug
+# -> android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+## Install
+
+```sh
+adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+```
+
+Then put your own game files into the app's data directory
+(`/sdcard/Android/data/org.tkdr.recomp/files/`) and launch **tkdr**.
+Logs (including crashes) go to logcat: `adb logcat -s tkdr SDL`.
+
+## Controls on Android
+
+- **Touch**: first touch shows the on-screen pad (d-pad, face buttons, L/R,
+  Start/Select, **≡** = settings). Portrait: game on top, pad below; landscape:
+  pad over the sides. The device can rotate freely.
+- **On-screen controls on/off**: **≡** (or Back) -> *Input* -> **Touch controls**:
+  *Auto (show on first touch)*, *On*, *Off*; also the opacity slider. Saved to
+  `ms0/tkdr-touch.cfg` and used on the next launch.
+- **Controllers**: connect a gamepad (Bluetooth or USB). They work in-game right
+  away with the standard layout (d-pad/left stick, face buttons, L/R, Start/Select),
+  and appear in *Input* as `N controller(s) connected` with per-device rebinding
+  and SOCD modes. The phone's accelerometer is deliberately **not** treated as
+  a joystick.
+- **Back gesture / Back button**: opens and closes the settings; *About -> Exit
+  game* leaves the app.
+- **Video / Textures** tabs are the same as on desktop (renderer, internal
+  resolution 1x-4x, texture packs in `textures/` under the data dir).
+
+## Notes
+
+- `arm64-v8a` is for phones; `x86_64` is only for the Android emulator.
+- Performance depends on the phone's GPU; start at 1x and raise the internal
+  resolution in *Video*.
+- Movies need the H.264 decoder from `tools/build_ffmpeg_android.sh`
+  (`third_party/ffmpeg/android-<abi>/`).
+- The upstream build (`tools/build.sh --native/--web`) is unchanged.
