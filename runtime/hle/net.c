@@ -385,6 +385,10 @@ static void match_on_packet(const uint8_t *src, int port, const uint8_t *d, int 
 
 // ---------------------------------------------------------------- receive path
 
+static void pdp_on_data(const uint8_t *src, uint16_t sport, uint16_t dport, const uint8_t *d, int len);
+static void ptp_on_packet(const uint8_t *src, uint16_t sport, uint16_t dport, const uint8_t *d, int len);
+static void ptp_tick(uint64_t now);
+
 static void net_on_datagram(const uint8_t *p, int n) {
     if (n < 7 || memcmp(p, R_MAGIC, 4) != 0) return;
     if (p[4] == R_MEMBERS && n >= 15) {
@@ -400,8 +404,8 @@ static void net_on_datagram(const uint8_t *p, int n) {
         int sport = payload[1] | (payload[2] << 8);
         switch (payload[0]) {
         case CH_MATCHING: match_on_packet(src, sport, payload + 5, plen - 5); break;
-        case CH_PDP: break;  // TODO PDP
-        case CH_PTP: break;  // TODO PTP
+        case CH_PDP: pdp_on_data(src, (uint16_t)sport, (uint16_t)(payload[3] | (payload[4] << 8)), payload + 5, plen - 5); break;
+        case CH_PTP: ptp_on_packet(src, (uint16_t)sport, (uint16_t)(payload[3] | (payload[4] << 8)), payload + 5, plen - 5); break;
         }
     }
 }
@@ -425,6 +429,7 @@ void net_poll_events(void) {
         g_next_register_ms = now + 400;
     }
     net_drain_socket();
+    ptp_tick(now);
     // connect timeout
     if (g_ctl_state == CTL_CONNECTING && now > g_connect_deadline_ms) {
         fprintf(stderr, "net: adhocctl connect to group %.8s timed out (no relay)\n", (const char *)g_group);
@@ -469,22 +474,666 @@ void sceNetApctlAddHandler(Ctx *c) { netlog("sceNetApctlAddHandler", c); RET(0);
 void sceNetApctlDelHandler(Ctx *c) { netlog("sceNetApctlDelHandler", c); RET(0); }
 void sceNetApctlDisconnect(Ctx *c) { netlog("sceNetApctlDisconnect", c); RET(0); }
 
-// ---------------------------------------------------------------- sceNetAdhoc (PDP/PTP): not yet
-
 void sceNetAdhocInit(Ctx *c) { netlog("sceNetAdhocInit", c); RET(0); }
 void sceNetAdhocTerm(Ctx *c) { netlog("sceNetAdhocTerm", c); RET(0); }
-void sceNetAdhocPdpCreate(Ctx *c) { netlog("sceNetAdhocPdpCreate", c); RET(0x80020101u); }
-void sceNetAdhocPdpDelete(Ctx *c) { netlog("sceNetAdhocPdpDelete", c); RET(0x80020101u); }
-void sceNetAdhocPdpSend(Ctx *c) { netlog("sceNetAdhocPdpSend", c); RET(0x80020101u); }
-void sceNetAdhocPdpRecv(Ctx *c) { netlog("sceNetAdhocPdpRecv", c); RET(0x80020101u); }
-void sceNetAdhocPtpOpen(Ctx *c) { netlog("sceNetAdhocPtpOpen", c); RET(0x80020101u); }
-void sceNetAdhocPtpClose(Ctx *c) { netlog("sceNetAdhocPtpClose", c); RET(0x80020101u); }
-void sceNetAdhocPtpListen(Ctx *c) { netlog("sceNetAdhocPtpListen", c); RET(0x80020101u); }
-void sceNetAdhocPtpAccept(Ctx *c) { netlog("sceNetAdhocPtpAccept", c); RET(0x80020101u); }
-void sceNetAdhocPtpConnect(Ctx *c) { netlog("sceNetAdhocPtpConnect", c); RET(0x80020101u); }
-void sceNetAdhocPtpSend(Ctx *c) { netlog("sceNetAdhocPtpSend", c); RET(0x80020101u); }
-void sceNetAdhocPtpRecv(Ctx *c) { netlog("sceNetAdhocPtpRecv", c); RET(0x80020101u); }
-void sceNetAdhocPtpFlush(Ctx *c) { netlog("sceNetAdhocPtpFlush", c); RET(0x80020101u); }
+
+// ---------------------------------------------------------------- sceNetAdhoc PDP/PTP
+
+// PSP ad-hoc error codes (SCE_NET_ADHOC_ERROR_*)
+#define ADHOC_ERR_INVALID_SOCKET_ID 0x80410701u
+#define ADHOC_ERR_INVALID_ADDR 0x80410702u
+#define ADHOC_ERR_INVALID_PORT 0x80410703u
+#define ADHOC_ERR_INVALID_DATALEN 0x80410705u
+#define ADHOC_ERR_WOULD_BLOCK 0x80410709u
+#define ADHOC_ERR_PORT_IN_USE 0x8041070au
+#define ADHOC_ERR_NOT_CONNECTED 0x8041070bu
+#define ADHOC_ERR_INVALID_ARG 0x80410711u
+#define ADHOC_ERR_TIMEOUT 0x80410715u
+#define ADHOC_F_NONBLOCK 0x0001
+
+// 5th..8th HLE arguments live on the guest stack at [sp + 4*n]
+#define SARG(n) mem_r32(c->r[29] + 4 * (n))
+
+// channel payload: [ch][srcport u16][dstport u16][body...]
+static void chan_send(const uint8_t *dst, uint8_t ch, uint16_t sport, uint16_t dport, const uint8_t *body,
+                      int blen) {
+    uint8_t buf[1560];
+    if (blen > (int)sizeof buf - 5) blen = (int)sizeof buf - 5;
+    buf[0] = ch;
+    buf[1] = (uint8_t)(sport & 0xFF);
+    buf[2] = (uint8_t)(sport >> 8);
+    buf[3] = (uint8_t)(dport & 0xFF);
+    buf[4] = (uint8_t)(dport >> 8);
+    if (blen > 0) memcpy(buf + 5, body, (size_t)blen);
+    relay_send_data(g_group, dst, buf, 5 + blen);
+}
+
+// ---------------------------------------------------------------- PDP (datagram sockets)
+
+#define PDP_MAX 4
+#define PDP_QSZ 16
+typedef struct {
+    int used;
+    uint16_t port;
+    struct {
+        uint8_t smac[6];
+        uint16_t sport;
+        int len;
+    } q[PDP_QSZ];
+    uint8_t qd[PDP_QSZ][1500];
+    int qh, qn;
+} PdpSock;
+static PdpSock g_pdp[PDP_MAX];
+
+static void pdp_on_data(const uint8_t *src, uint16_t sport, uint16_t dport, const uint8_t *d, int len) {
+    for (int i = 0; i < PDP_MAX; i++) {
+        PdpSock *s = &g_pdp[i];
+        if (!s->used || s->port != dport) continue;
+        if (s->qn >= PDP_QSZ) return;  // queue full: drop (datagrams are unreliable)
+        int slot = (s->qh + s->qn) % PDP_QSZ;
+        memcpy(s->q[slot].smac, src, 6);
+        s->q[slot].sport = sport;
+        if (len > 1500) len = 1500;
+        s->q[slot].len = len;
+        memcpy(s->qd[slot], d, (size_t)len);
+        s->qn++;
+        return;
+    }
+}
+
+void sceNetAdhocPdpCreate(Ctx *c) {
+    netlog("sceNetAdhocPdpCreate", c);
+    uint16_t port = (uint16_t)(ARG(1) & 0xFFFF);
+    if (port == 0) {
+        RET(ADHOC_ERR_INVALID_PORT);
+        return;
+    }
+    for (int i = 0; i < PDP_MAX; i++) {
+        if (g_pdp[i].used && g_pdp[i].port == port) {
+            RET(ADHOC_ERR_PORT_IN_USE);
+            return;
+        }
+    }
+    for (int i = 0; i < PDP_MAX; i++)
+        if (!g_pdp[i].used) {
+            memset(&g_pdp[i], 0, sizeof g_pdp[i]);
+            g_pdp[i].used = 1;
+            g_pdp[i].port = port;
+            RET((uint32_t)(i + 1));
+            return;
+        }
+    RET(ADHOC_ERR_PORT_IN_USE);
+}
+void sceNetAdhocPdpDelete(Ctx *c) {
+    netlog("sceNetAdhocPdpDelete", c);
+    int id = (int)ARG(0);
+    if (id < 1 || id > PDP_MAX || !g_pdp[id - 1].used) {
+        RET(ADHOC_ERR_INVALID_SOCKET_ID);
+        return;
+    }
+    g_pdp[id - 1].used = 0;
+    RET(0);
+}
+void sceNetAdhocPdpSend(Ctx *c) {
+    netlog("sceNetAdhocPdpSend", c);
+    int id = (int)ARG(0);
+    const uint8_t *dmac = ARG(1) ? (const uint8_t *)host(ARG(1)) : NULL;
+    uint16_t dport = (uint16_t)(ARG(2) & 0xFFFF);
+    uint32_t data = ARG(3);
+    int len = (int)SARG(0);
+    if (id < 1 || id > PDP_MAX || !g_pdp[id - 1].used) {
+        RET(ADHOC_ERR_INVALID_SOCKET_ID);
+        return;
+    }
+    if (!dmac || !data || len < 0) {
+        RET(ADHOC_ERR_INVALID_ARG);
+        return;
+    }
+    if (len > 1500) len = 1500;
+    chan_send(dmac, CH_PDP, g_pdp[id - 1].port, dport, host(data), len);
+    RET(0);
+}
+void sceNetAdhocPdpRecv(Ctx *c) {
+    static uint64_t last_log;
+    if (now_ms() >= last_log + 2000) {
+        last_log = now_ms();
+        netlog("sceNetAdhocPdpRecv", c);
+    }
+    int id = (int)ARG(0);
+    uint32_t macout = ARG(1), portout = ARG(2), data = ARG(3);
+    uint32_t lenptr = SARG(0), timeout = SARG(1);
+    int flag = (int)SARG(2);
+    if (id < 1 || id > PDP_MAX || !g_pdp[id - 1].used) {
+        RET(ADHOC_ERR_INVALID_SOCKET_ID);
+        return;
+    }
+    PdpSock *s = &g_pdp[id - 1];
+    uint64_t deadline = timeout ? hle_time_us() + timeout : 0;
+    for (;;) {
+        if (s->qn > 0) {
+            int slot = s->qh;
+            if (macout) memcpy(host(macout), s->q[slot].smac, 6);
+            if (portout) mem_w16(portout, s->q[slot].sport);
+            int want = lenptr ? (int)mem_r32(lenptr) : 0;
+            int n = s->q[slot].len < want ? s->q[slot].len : want;
+            if (n > 0 && data) memcpy(host(data), s->qd[slot], (size_t)n);
+            if (lenptr) mem_w32(lenptr, (uint32_t)n);
+            s->qh = (s->qh + 1) % PDP_QSZ;
+            s->qn--;
+            RET(0);
+            return;
+        }
+        if (flag & ADHOC_F_NONBLOCK) {
+            RET(ADHOC_ERR_WOULD_BLOCK);
+            return;
+        }
+        if (deadline && hle_time_us() >= deadline) {
+            RET(ADHOC_ERR_TIMEOUT);
+            return;
+        }
+        thread_delay(c, 1000, 0);  // yields to the other guest threads (pumps the network)
+    }
+}
+
+// ---------------------------------------------------------------- PTP (reliable byte stream)
+
+#define PTP_MAX 8
+#define PTP_SBUF 16384
+#define PTP_RBUF 32768
+#define PTP_MSS 1000
+enum { PTP_UNUSED = 0, PTP_LISTEN = 1, PTP_SYN_SENT = 2, PTP_SYN_RCVD = 3, PTP_ESTABLISHED = 4 };
+enum { PTPT_SYN = 1, PTPT_SYNACK = 2, PTPT_ACK = 3, PTPT_DATA = 4, PTPT_FIN = 5 };
+
+typedef struct {
+    int used, state;
+    uint8_t pmac[6];
+    uint16_t lport, pport;
+    uint32_t sseq;  // next byte sequence number to send (unacked bytes start at sseq - sck)
+    int sck;        // unacked bytes in sbuf[0..sck)
+    uint8_t *sbuf;
+    int rlen;       // unread bytes in rbuf[0..rlen)
+    uint8_t *rbuf;
+    uint32_t rack;  // next expected sequence number from the peer
+    int need_ack;
+    uint64_t last_tx_ms, rexmit_ms;
+    int tries;
+    int listener;  // child socket: index of its listening socket (-1: none / already accepted)
+    int backlog, pending[4], npending;  // listening socket: established children waiting for Accept
+} PtpSock;
+static PtpSock g_ptp[PTP_MAX];
+static uint32_t g_ptp_isn = 0x12340000u;
+
+static PtpSock *ptp_get(int id) {
+    if (id < 1 || id > PTP_MAX) return NULL;
+    PtpSock *s = &g_ptp[id - 1];
+    return s->used ? s : NULL;
+}
+
+static uint16_t ptp_ephemeral_port(void) {
+    static uint16_t next = 0x5000;
+    for (int k = 0; k < 2000; k++) {
+        next = (uint16_t)(next == 0xFEFF ? 0x5000 : next + 1);
+        int clash = 0;
+        for (int i = 0; i < PTP_MAX; i++)
+            if (g_ptp[i].used && g_ptp[i].lport == next) clash = 1;
+        if (!clash) return next;
+    }
+    return 0x5000;
+}
+
+static void put32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+static uint32_t get32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void ptp_send_raw(PtpSock *s, uint8_t type, uint32_t seq, uint32_t ack, const uint8_t *data, int len) {
+    uint8_t b[12 + PTP_MSS];
+    if (len > PTP_MSS) len = PTP_MSS;
+    b[0] = type;
+    b[1] = b[2] = b[3] = 0;
+    put32(b + 4, seq);
+    put32(b + 8, ack);
+    if (len > 0 && data) memcpy(b + 12, data, (size_t)len);
+    chan_send(s->pmac, CH_PTP, s->lport, s->pport, b, 12 + len);
+}
+static void ptp_send_ack(PtpSock *s) {
+    ptp_send_raw(s, PTPT_ACK, s->sseq, s->rack, NULL, 0);
+    s->need_ack = 0;
+}
+// send every unacked byte (chunks of PTP_MSS); also exercises the retransmit timer
+static void ptp_send_unacked(PtpSock *s) {
+    uint32_t base = s->sseq - (uint32_t)s->sck;
+    for (int off = 0; off < s->sck; off += PTP_MSS) {
+        int n = s->sck - off < PTP_MSS ? s->sck - off : PTP_MSS;
+        ptp_send_raw(s, PTPT_DATA, base + (uint32_t)off, s->rack, s->sbuf + off, n);
+    }
+    s->need_ack = 0;
+    s->last_tx_ms = now_ms();
+}
+
+static void ptp_free(PtpSock *s) {
+    if (s->listener >= 0 && s->listener < PTP_MAX) {
+        PtpSock *l = &g_ptp[s->listener];
+        for (int i = 0; i < l->npending; i++)
+            if (l->pending[i] == (int)(s - g_ptp)) {
+                memmove(&l->pending[i], &l->pending[i + 1], sizeof l->pending[0] * (size_t)(l->npending - i - 1));
+                l->npending--;
+                break;
+            }
+    }
+    free(s->sbuf);
+    free(s->rbuf);
+    memset(s, 0, sizeof *s);
+    s->listener = -1;
+}
+
+static int ptp_alloc(uint8_t *pmac, uint16_t lport, uint16_t pport, int state) {
+    for (int i = 0; i < PTP_MAX; i++) {
+        PtpSock *s = &g_ptp[i];
+        if (s->used) continue;
+        memset(s, 0, sizeof *s);
+        s->sbuf = (uint8_t *)malloc(PTP_SBUF);
+        s->rbuf = (uint8_t *)malloc(PTP_RBUF);
+        if (!s->sbuf || !s->rbuf) {
+            free(s->sbuf);
+            free(s->rbuf);
+            memset(s, 0, sizeof *s);
+            return -1;
+        }
+        s->used = 1;
+        s->state = state;
+        if (pmac) memcpy(s->pmac, pmac, 6);
+        s->lport = lport;
+        s->pport = pport;
+        s->listener = -1;
+        s->rexmit_ms = 150;
+        return i;
+    }
+    return -1;
+}
+
+// a packet for one of our PTP sockets: [type][0,0,0][seq u32][ack u32][payload...]
+static void ptp_on_packet(const uint8_t *src, uint16_t sport, uint16_t dport, const uint8_t *d, int len) {
+    if (len < 12) return;
+    uint8_t type = d[0];
+    uint32_t seq = get32(d + 4), ack = get32(d + 8);
+    const uint8_t *data = d + 12;
+    int dlen = len - 12;
+    uint64_t now = now_ms();
+
+    if (type == PTPT_SYN) {
+        // find the listening socket bound to dport
+        for (int i = 0; i < PTP_MAX; i++) {
+            PtpSock *l = &g_ptp[i];
+            if (!l->used || l->state != PTP_LISTEN || l->lport != dport) continue;
+            int ci = ptp_alloc(src, dport, sport, PTP_SYN_RCVD);
+            if (ci < 0) return;
+            PtpSock *ch = &g_ptp[ci];
+            ch->listener = i;
+            ch->rack = seq + 1;
+            ch->sseq = (g_ptp_isn += 0x10001u);
+            ch->last_tx_ms = now;
+            ptp_send_raw(ch, PTPT_SYNACK, ch->sseq, ch->rack, NULL, 0);
+            ch->sseq += 1;  // SYN consumes one sequence number
+            return;
+        }
+        return;
+    }
+
+    // connected / connecting sockets
+    PtpSock *s = NULL;
+    for (int i = 0; i < PTP_MAX; i++) {
+        PtpSock *t = &g_ptp[i];
+        if (t->used && t->state != PTP_LISTEN && t->lport == dport && t->pport == sport && mac_eq(t->pmac, src)) {
+            s = t;
+            break;
+        }
+    }
+    if (!s) return;
+
+    if (type == PTPT_SYNACK) {
+        if (s->state == PTP_SYN_SENT && ack == s->sseq) {
+            s->state = PTP_ESTABLISHED;
+            s->rack = seq + 1;
+            ptp_send_ack(s);
+        }
+        return;
+    }
+    if (type == PTPT_FIN) {
+        ptp_send_ack(s);
+        ptp_free(s);
+        return;
+    }
+    if (type == PTPT_ACK || type == PTPT_DATA) {
+        // they acknowledge our bytes [base .. ack)
+        uint32_t base = s->sseq - (uint32_t)s->sck;
+        int32_t acked = (int32_t)(ack - base);
+        if (s->state == PTP_SYN_RCVD) {
+            if (ack == s->sseq) {  // handshake complete; queue for the listener
+                s->state = PTP_ESTABLISHED;
+                if (s->listener >= 0) {
+                    PtpSock *l = &g_ptp[s->listener];
+                    if (l->npending < 4) l->pending[l->npending++] = (int)(s - g_ptp);
+                }
+            }
+        } else if (s->state == PTP_ESTABLISHED && acked > 0) {
+            if (acked > s->sck) acked = s->sck;
+            memmove(s->sbuf, s->sbuf + acked, (size_t)(s->sck - acked));
+            s->sck -= acked;
+        }
+    }
+    if (type == PTPT_DATA && s->state == PTP_ESTABLISHED) {
+        if (dlen > 0) {
+            if (seq == s->rack) {
+                int space = PTP_RBUF - s->rlen;
+                if (dlen <= space) {
+                    memcpy(s->rbuf + s->rlen, data, (size_t)dlen);
+                    s->rlen += dlen;
+                    s->rack += (uint32_t)dlen;
+                }
+            }
+            s->need_ack = 1;  // ack new data, duplicates and gaps (peer retransmits)
+        }
+    }
+}
+
+static void ptp_tick(uint64_t now) {
+    for (int i = 0; i < PTP_MAX; i++) {
+        PtpSock *s = &g_ptp[i];
+        if (!s->used) continue;
+        if (s->state == PTP_SYN_SENT) {
+            if (now - s->last_tx_ms >= 250 && s->tries < 40) {
+                s->tries++;
+                ptp_send_raw(s, PTPT_SYN, s->sseq - 1, 0, NULL, 0);
+                s->last_tx_ms = now;
+            }
+        } else if (s->state == PTP_SYN_RCVD) {
+            if (now - s->last_tx_ms >= 250) {
+                if (s->tries < 40) {
+                    s->tries++;
+                    ptp_send_raw(s, PTPT_SYNACK, s->sseq - 1, s->rack, NULL, 0);
+                    s->last_tx_ms = now;
+                } else {
+                    ptp_free(s);  // handshake never completed
+                }
+            }
+        } else if (s->state == PTP_ESTABLISHED) {
+            if (s->need_ack) ptp_send_ack(s);
+            if (s->sck > 0 && now - s->last_tx_ms >= s->rexmit_ms) ptp_send_unacked(s);
+        }
+    }
+}
+
+void sceNetAdhocPtpOpen(Ctx *c) {
+    netlog("sceNetAdhocPtpOpen", c);
+    const uint8_t *dstmac = ARG(2) ? (const uint8_t *)host(ARG(2)) : NULL;
+    uint32_t sport = ARG(1) & 0xFFFF, dport = ARG(3) & 0xFFFF;
+    uint32_t flag = SARG(3);
+    fprintf(stderr, "net:   PtpOpen srcport=%u dstport=%u bufsize=%u rexmt=%u cnt=%u flag=%u\n", sport, dport, SARG(0),
+            SARG(1), SARG(2), flag);
+    if (!dstmac || dport == 0 || dport == 0xFFFF) {
+        RET(ADHOC_ERR_INVALID_PORT);
+        return;
+    }
+    uint16_t lport = sport ? (uint16_t)sport : ptp_ephemeral_port();
+    int idx = ptp_alloc(dstmac, lport, (uint16_t)dport, PTP_SYN_SENT);
+    if (idx < 0) {
+        RET(ADHOC_ERR_PORT_IN_USE);
+        return;
+    }
+    PtpSock *s = &g_ptp[idx];
+    s->sseq = (g_ptp_isn += 0x10001u);
+    s->last_tx_ms = now_ms();
+    ptp_send_raw(s, PTPT_SYN, s->sseq, 0, NULL, 0);
+    s->sseq += 1;  // SYN consumes one sequence number
+    // Open blocks until the handshake completes (up to ~4 s)
+    uint64_t deadline = hle_time_us() + 4000000ull;
+    while (s->state == PTP_SYN_SENT && hle_time_us() < deadline) thread_delay(c, 1000, 0);
+    if (s->state != PTP_ESTABLISHED) {
+        fprintf(stderr, "net:   PtpOpen -> timeout (state %d)\n", s->state);
+        ptp_free(s);
+        RET(ADHOC_ERR_TIMEOUT);
+        return;
+    }
+    RET((uint32_t)(idx + 1));
+}
+void sceNetAdhocPtpListen(Ctx *c) {
+    netlog("sceNetAdhocPtpListen", c);
+    uint32_t sport = ARG(1) & 0xFFFF, backlog = SARG(1);
+    fprintf(stderr, "net:   PtpListen port=%u bufsize=%u rexmt=%u cnt=%u backlog=%u flag=%u\n", sport, ARG(2), ARG(3),
+            SARG(0), backlog, SARG(2));
+    if (sport == 0 || sport == 0xFFFF) {
+        RET(ADHOC_ERR_INVALID_PORT);
+        return;
+    }
+    for (int i = 0; i < PTP_MAX; i++)
+        if (g_ptp[i].used && g_ptp[i].state == PTP_LISTEN && g_ptp[i].lport == (uint16_t)sport) {
+            RET(ADHOC_ERR_PORT_IN_USE);
+            return;
+        }
+    int idx = ptp_alloc(NULL, (uint16_t)sport, 0, PTP_LISTEN);
+    if (idx < 0) {
+        RET(ADHOC_ERR_PORT_IN_USE);
+        return;
+    }
+    g_ptp[idx].backlog = backlog > 4 ? 4 : (int)backlog;
+    RET((uint32_t)(idx + 1));
+}
+void sceNetAdhocPtpAccept(Ctx *c) {
+    netlog("sceNetAdhocPtpAccept", c);
+    int id = (int)ARG(0);
+    uint32_t macout = ARG(1), portout = ARG(2), timeout = ARG(3);
+    int flag = (int)SARG(0);
+    PtpSock *s = ptp_get(id);
+    if (!s || s->state != PTP_LISTEN) {
+        RET(ADHOC_ERR_INVALID_SOCKET_ID);
+        return;
+    }
+    uint64_t deadline = timeout ? hle_time_us() + timeout : 0;
+    for (;;) {
+        if (s->npending > 0) {
+            int ci = s->pending[0];
+            memmove(&s->pending[0], &s->pending[1], sizeof s->pending[0] * (size_t)(s->npending - 1));
+            s->npending--;
+            PtpSock *ch = &g_ptp[ci];
+            ch->listener = -1;
+            if (macout) memcpy(host(macout), ch->pmac, 6);
+            if (portout) mem_w16(portout, ch->pport);
+            RET((uint32_t)(ci + 1));
+            return;
+        }
+        if (flag & ADHOC_F_NONBLOCK) {
+            RET(ADHOC_ERR_WOULD_BLOCK);
+            return;
+        }
+        if (deadline && hle_time_us() >= deadline) {
+            RET(ADHOC_ERR_TIMEOUT);
+            return;
+        }
+        thread_delay(c, 1000, 0);
+    }
+}
+void sceNetAdhocPtpConnect(Ctx *c) {
+    netlog("sceNetAdhocPtpConnect", c);
+    int id = (int)ARG(0);
+    uint32_t timeout = ARG(1);
+    int flag = (int)ARG(2);
+    PtpSock *s = ptp_get(id);
+    if (!s) {
+        RET(ADHOC_ERR_INVALID_SOCKET_ID);
+        return;
+    }
+    if (s->state == PTP_ESTABLISHED) {
+        RET(0);
+        return;
+    }
+    if (s->state != PTP_SYN_SENT) {
+        RET(ADHOC_ERR_NOT_CONNECTED);
+        return;
+    }
+    uint64_t deadline = timeout ? hle_time_us() + timeout : 0;
+    for (;;) {
+        if (s->state == PTP_ESTABLISHED) {
+            RET(0);
+            return;
+        }
+        if (s->state != PTP_SYN_SENT) {
+            RET(ADHOC_ERR_TIMEOUT);
+            return;
+        }
+        if (flag & ADHOC_F_NONBLOCK) {
+            RET(ADHOC_ERR_WOULD_BLOCK);
+            return;
+        }
+        if (deadline && hle_time_us() >= deadline) {
+            RET(ADHOC_ERR_TIMEOUT);
+            return;
+        }
+        thread_delay(c, 1000, 0);
+    }
+}
+void sceNetAdhocPtpSend(Ctx *c) {
+    static uint64_t last_log;
+    if (now_ms() >= last_log + 2000) {
+        last_log = now_ms();
+        netlog("sceNetAdhocPtpSend", c);
+    }
+    int id = (int)ARG(0);
+    uint32_t data = ARG(1), lenptr = ARG(2), timeout = ARG(3);
+    int flag = (int)SARG(0);
+    PtpSock *s = ptp_get(id);
+    if (!s || s->state == PTP_LISTEN) {
+        RET(ADHOC_ERR_INVALID_SOCKET_ID);
+        return;
+    }
+    if (s->state != PTP_ESTABLISHED) {
+        RET(ADHOC_ERR_NOT_CONNECTED);
+        return;
+    }
+    int want = lenptr ? (int)mem_r32(lenptr) : 0;
+    if (want < 0 || (want > 0 && !data)) {
+        RET(ADHOC_ERR_INVALID_DATALEN);
+        return;
+    }
+    if (want == 0) {
+        RET(0);
+        return;
+    }
+    int done = 0;
+    uint64_t deadline = timeout ? hle_time_us() + timeout : 0;
+    for (;;) {
+        int space = PTP_SBUF - s->sck;
+        int n = want - done < space ? want - done : space;
+        if (n > 0) {
+            memcpy(s->sbuf + s->sck, host(data + (uint32_t)done), (size_t)n);
+            s->sck += n;
+            done += n;
+            ptp_send_unacked(s);
+        }
+        if (done == want) break;
+        if (s->state != PTP_ESTABLISHED) break;
+        if (flag & ADHOC_F_NONBLOCK) break;
+        if (deadline && hle_time_us() >= deadline) break;
+        thread_delay(c, 1000, 0);
+    }
+    if (lenptr) mem_w32(lenptr, (uint32_t)done);
+    RET(done > 0 ? 0 : ADHOC_ERR_WOULD_BLOCK);
+}
+void sceNetAdhocPtpRecv(Ctx *c) {
+    static uint64_t last_log;
+    if (now_ms() >= last_log + 2000) {
+        last_log = now_ms();
+        netlog("sceNetAdhocPtpRecv", c);
+    }
+    int id = (int)ARG(0);
+    uint32_t data = ARG(1), lenptr = ARG(2), timeout = ARG(3);
+    int flag = (int)SARG(0);
+    PtpSock *s = ptp_get(id);
+    if (!s || s->state == PTP_LISTEN) {
+        RET(ADHOC_ERR_INVALID_SOCKET_ID);
+        return;
+    }
+    if (s->state != PTP_ESTABLISHED) {
+        RET(ADHOC_ERR_NOT_CONNECTED);
+        return;
+    }
+    uint64_t deadline = timeout ? hle_time_us() + timeout : 0;
+    for (;;) {
+        if (s->rlen > 0) {
+            int want = lenptr ? (int)mem_r32(lenptr) : 0;
+            int n = want < s->rlen ? want : s->rlen;
+            if (n > 0 && data) memcpy(host(data), s->rbuf, (size_t)n);
+            memmove(s->rbuf, s->rbuf + n, (size_t)(s->rlen - n));
+            s->rlen -= n;
+            if (lenptr) mem_w32(lenptr, (uint32_t)n);
+            RET(0);
+            return;
+        }
+        if (flag & ADHOC_F_NONBLOCK) {
+            RET(ADHOC_ERR_WOULD_BLOCK);
+            return;
+        }
+        if (s->state != PTP_ESTABLISHED) {
+            RET(ADHOC_ERR_NOT_CONNECTED);
+            return;
+        }
+        if (deadline && hle_time_us() >= deadline) {
+            RET(ADHOC_ERR_TIMEOUT);
+            return;
+        }
+        thread_delay(c, 1000, 0);
+    }
+}
+void sceNetAdhocPtpFlush(Ctx *c) {
+    netlog("sceNetAdhocPtpFlush", c);
+    int id = (int)ARG(0);
+    uint32_t timeout = ARG(1);
+    int flag = (int)ARG(2);
+    PtpSock *s = ptp_get(id);
+    if (!s || s->state == PTP_LISTEN) {
+        RET(ADHOC_ERR_INVALID_SOCKET_ID);
+        return;
+    }
+    if (s->state != PTP_ESTABLISHED) {
+        RET(0);
+        return;
+    }
+    uint64_t deadline = timeout ? hle_time_us() + timeout : 0;
+    for (;;) {
+        if (s->sck == 0) {
+            RET(0);
+            return;
+        }
+        if (flag & ADHOC_F_NONBLOCK) {
+            RET(ADHOC_ERR_WOULD_BLOCK);
+            return;
+        }
+        if (deadline && hle_time_us() >= deadline) {
+            RET(ADHOC_ERR_TIMEOUT);
+            return;
+        }
+        thread_delay(c, 1000, 0);
+    }
+}
+void sceNetAdhocPtpClose(Ctx *c) {
+    netlog("sceNetAdhocPtpClose", c);
+    int id = (int)ARG(0);
+    PtpSock *s = ptp_get(id);
+    if (!s) {
+        RET(ADHOC_ERR_INVALID_SOCKET_ID);
+        return;
+    }
+    if (s->state == PTP_ESTABLISHED || s->state == PTP_SYN_RCVD || s->state == PTP_SYN_SENT)
+        ptp_send_raw(s, PTPT_FIN, s->sseq, s->rack, NULL, 0);
+    ptp_free(s);
+    RET(0);
+}
+
 
 // ---------------------------------------------------------------- sceNetAdhocctl
 
