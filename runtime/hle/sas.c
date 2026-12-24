@@ -89,8 +89,10 @@ static int16_t next_sample(Voice *v) {
     }
     if (v->ended) return 0;
     if (v->cur == 28) {
-        if (v->loop_next && v->loop_block >= 0) {
-            v->read = v->vag_addr + 16 * (uint32_t)v->loop_block + 16;
+        // loop_block stays -1 until a flag-6 block; a flag-3 with no flag 6 seen
+        // loops back to the start (block -1, so the first block decoded is 0)
+        if (v->loop_next) {
+            v->read = v->vag_addr + 16 * (uint32_t)(v->loop_block + 1);
             v->block = v->loop_block;
             v->loop_next = 0;
         }

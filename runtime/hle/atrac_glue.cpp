@@ -1,6 +1,8 @@
 // C interface to the FFmpeg-derived ATRAC3/ATRAC3+ decoders (third_party/at3_standalone).
 #include "at3_decoders.h"
 
+#include <string.h>
+
 extern "C" {
 
 struct AtracDecoder {
@@ -34,9 +36,16 @@ void atrac_dec_flush(AtracDecoder *d) {
 
 // Decode one frame into planar float; returns samples per channel (<= 0 on error).
 int atrac_dec_frame(AtracDecoder *d, const uint8_t *buf, int size, float *left, float *right) {
+    // The bit reader may load whole words past the frame end; keep a zeroed tail so
+    // the overread never crosses into an unmapped page (seen on Android for the
+    // last frame of a voice clip).
+    static uint8_t padded[1 << 16];
+    if (size < 0 || size > (int)sizeof padded - 4096) return -1;
+    memcpy(padded, buf, (size_t)size);
+    memset(padded + size, 0, 4096);
     float *out[2] = {left, right};
     int n = 0;
-    int r = d->p ? atrac3p_decode_frame(d->p, out, &n, buf, size) : atrac3_decode_frame(d->a3, out, &n, buf, size);
+    int r = d->p ? atrac3p_decode_frame(d->p, out, &n, padded, size) : atrac3_decode_frame(d->a3, out, &n, padded, size);
     return r < 0 ? r : n;
 }
 }
