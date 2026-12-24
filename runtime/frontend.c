@@ -70,7 +70,7 @@ static uint32_t frames, last;
 
 void script_tick(void);
 
-int g_fps_game, g_fps_display;  // last second, for the F2 overlay
+int g_fps_game, g_fps_display;  // last second, for the fps overlay (F2 / Video > Show FPS)
 
 #if !defined(__EMSCRIPTEN__) && !defined(__ANDROID__)
 // GL_RECORD_MP4=start:seconds:file.mp4: the whole window (game and overlays) as shown, encoded by ffmpeg

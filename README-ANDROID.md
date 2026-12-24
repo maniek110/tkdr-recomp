@@ -18,7 +18,7 @@ from its app data folder on the device — see [Game data files on the device](#
 | `runtime/android/android_main.c` | `SDL_main` entry for SDLActivity, stdio -> logcat (tag `tkdr`), Back-button JNI hook |
 | `runtime/main.c` | Android uses the app's external files directory as working directory |
 | `runtime/frontend.c` | GLES 3.0 context, fullscreen window, orientation changes, pause/resume audio, desktop-only code excluded |
-| `runtime/ui/ui.cpp` | settings scaled to the display density, **On-screen controls** setting (Auto / On / Off), Back toggles settings, Exit button |
+| `runtime/ui/ui.cpp` | settings scaled to the display density, **On-screen controls** setting (Auto / On / Off), **Show FPS** setting, Back toggles settings, Exit button |
 | `android/` | Gradle project (AGP 8.7, `minSdk 26`), `TkdrActivity` (SDLActivity subclass), manifest |
 | `tools/build_ffmpeg_android.sh` | FFmpeg H.264 decoder for `arm64-v8a` and `x86_64` (NDK clang) |
 
@@ -39,16 +39,16 @@ ANDROID_NDK_ROOT=/path/to/ndk/27.2.12479018 sh tools/build_ffmpeg_android.sh
 
 # 2. the APK (both ABIs; or add -Pabi=arm64-v8a for phone only)
 cd android && gradle assembleDebug
-# -> android/app/build/outputs/apk/debug/TKDR_Android_0.3.0.apk
+# -> android/app/build/outputs/apk/debug/TKDR_Android_0.3.1.apk
 ```
 
 The APK is named `TKDR_Android_<versionName>.apk`, using the `versionName` from
-`android/app/build.gradle` (shown here with version `0.3.0`).
+`android/app/build.gradle` (shown here with version `0.3.1`).
 
 ## Install
 
 ```sh
-adb install -r android/app/build/outputs/apk/debug/TKDR_Android_0.3.0.apk
+adb install -r android/app/build/outputs/apk/debug/TKDR_Android_0.3.1.apk
 ```
 
 ### Game data files on the device
@@ -102,7 +102,9 @@ Then launch **tkdr**. Logs go to logcat: `adb logcat -s tkdr SDL`.
 - **Back gesture / Back button**: opens and closes the settings; *About -> Exit
   game* leaves the app.
 - **Video / Textures** tabs are the same as on desktop (renderer, internal
-  resolution 1x-4x, texture packs in `textures/` under the data dir).
+  resolution 1x-4x, **Show FPS** overlay, texture packs in `textures/` under
+  the data dir). The FPS setting is saved in `ms0/tkdr-video.cfg` and used on
+  the next launch.
 
 ## Notes
 

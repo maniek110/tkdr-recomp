@@ -17,7 +17,7 @@ static float g_ui_scale = 1.f;  // Android: ImGui drawn at the screen's density
 static bool g_open;
 static int g_capture_action = -1;  // action waiting for an input to bind
 static bool g_capture_armed;  // wait until everything is released first
-static bool g_show_fps;  // F2
+static bool g_show_fps;  // F2 or Video > Show FPS
 extern "C" int g_fps_game, g_fps_display;
 static void video_load();
 
@@ -27,7 +27,6 @@ extern "C" {
 void ui_init(SDL_Window *win, SDL_Renderer *ren, int gles) {
     g_ren = ren;
     g_win = win;
-    if (getenv("SHOW_FPS")) g_show_fps = true;  // F2 from the start (recordings)
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO &io = ImGui::GetIO();
@@ -53,6 +52,7 @@ void ui_init(SDL_Window *win, SDL_Renderer *ren, int gles) {
     }
     input_load();
     video_load();
+    if (getenv("SHOW_FPS")) g_show_fps = true;  // F2 from the start (recordings)
     touch_load();
 }
 
@@ -137,21 +137,24 @@ void texrep_request_dump(int on);
 void texrep_status(int *replacements, int *dumping, const char **dir);
 }
 
-// ms0/tkdr-video.cfg: "scale=N"
+// ms0/tkdr-video.cfg: "scale=N gpu=N fps=N" (fps= is optional in older files)
 static void video_load() {
-    if (getenv("RENDER_SCALE")) return;  // the command line wins
     FILE *f = fopen("ms0/tkdr-video.cfg", "r");
     if (!f) return;
-    int n, gpu = 1;
-    if (fscanf(f, "scale=%d gpu=%d", &n, &gpu) >= 1) gpu_set_render_scale(n);
-    gpu_set_gpu_renderer(gpu);
+    int n = 0, gpu = 1, fps = -1;
+    int got = fscanf(f, "scale=%d gpu=%d fps=%d", &n, &gpu, &fps);
     fclose(f);
+    if (!getenv("RENDER_SCALE")) {  // the command line wins
+        if (got >= 1) gpu_set_render_scale(n);
+        gpu_set_gpu_renderer(gpu);
+    }
+    if (got >= 3) g_show_fps = fps != 0;
 }
 
 static void video_save(int scale) {
     FILE *f = fopen("ms0/tkdr-video.cfg", "w");
     if (!f) return;
-    fprintf(f, "scale=%d gpu=%d\n", scale, gpu_renderer_wanted());
+    fprintf(f, "scale=%d gpu=%d fps=%d\n", scale, gpu_renderer_wanted(), g_show_fps ? 1 : 0);
     fclose(f);
     web_persist();
 }
@@ -181,6 +184,13 @@ static void video_tab() {
     }
     ImGui::TextDisabled(gpu ? "Rendered by the graphics card: high scales are cheap."
                             : "Software renderer: higher scales need a fast CPU.");
+    ImGui::Separator();
+    bool show_fps = g_show_fps;
+    if (ImGui::Checkbox("Show FPS", &show_fps)) {
+        g_show_fps = show_fps;
+        video_save(cur);
+    }
+    ImGui::TextDisabled("Frames per second, shown in the top-left corner.");
 }
 
 static void textures_tab() {
