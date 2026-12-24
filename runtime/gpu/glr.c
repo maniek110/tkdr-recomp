@@ -190,14 +190,15 @@ void glr_list_end(void) {
 // ---------------------------------------------------------------- GL side
 
 static int g_gles, g_scale = 1;
-static GLuint g_prog, g_vao, g_vbo, g_samplers[8];
+static GLuint g_prog, g_prog_at, g_vao, g_vbo, g_samplers[8];
 static GLuint g_blank;  // 1x1 texture bound when nothing is sampled (WebGL rejects a
                         // draw while the target FBO's own texture is bound, even unused)
 static GLuint g_present_prog, g_present_vao, g_present_vbo, g_present_tex;
 static int g_present_tw, g_present_th;
-static struct {
+typedef struct {
     GLint tex_on, func, rgba, dbl, env, atest, afunc, aref, amask, srcfix, fixa, tex;
-} U;
+} Uniforms;
+static Uniforms U0, U1, *U = &U0;
 static GLint g_present_u_tex;
 
 #define FB_LOGICAL 512  // FBOs cover 512 x 512 PSP pixels
@@ -257,8 +258,10 @@ static const char *k_vs =
     "out vec4 v_col;\n"
     "void main() { gl_Position = a_pos; v_uv = a_uv; v_col = a_col; }\n";
 
-// The GE's texture functions and alpha test (raster.c shade() is the reference)
-static const char *k_fs =
+// The GE's texture functions and alpha test (raster.c shade() is the reference).
+// Two fragment programs: the opaque one has no discard, so mobile GPUs keep
+// their early-z path for it (any discard or gl_FragDepth write turns it off).
+static const char *k_fs_head =
     "uniform sampler2D u_tex;\n"
     "uniform int u_tex_on, u_func, u_rgba, u_dbl, u_atest, u_afunc, u_aref, u_amask, u_srcfix;\n"
     "uniform vec3 u_env, u_fixa;\n"
@@ -275,8 +278,9 @@ static const char *k_fs =
     "    else if (u_func == 3) { c.rgb = t.rgb; if (u_rgba != 0) c.a = t.a; }\n"
     "    else { c.rgb = min(c.rgb + t.rgb, vec3(1.0)); if (u_rgba != 0) c.a *= t.a; }\n"
     "    if (u_dbl != 0) c.rgb = min(c.rgb * 2.0, vec3(1.0));\n"
-    "  }\n"
-    "  if (u_atest != 0) {\n"
+    "  }\n";
+static const char *k_fs_atest =
+    "  {\n"
     "    int a = int(c.a * 255.0 + 0.5) & u_amask, r = u_aref & u_amask;\n"
     "    bool pass;\n"
     "    if (u_afunc == 0) pass = false;\n"
@@ -288,9 +292,9 @@ static const char *k_fs =
     "    else if (u_afunc == 6) pass = a > r;\n"
     "    else pass = a >= r;\n"
     "    if (!pass) discard;\n"
-    "  }\n"
+    "  }\n";
+static const char *k_fs_tail =
     "  if (u_srcfix != 0) c.rgb *= u_fixa;  // fixed source blend factor\n"
-    "  gl_FragDepth = floor(gl_FragCoord.z * 65535.0) / 65535.0;  // the GE's 16-bit depth: coplanar layers tie as on the PSP\n"
     "  o_col = c;\n"
     "}\n";
 
@@ -352,14 +356,25 @@ static GLuint link(const char *vs, const char *fs, const char *const *attribs, i
 int glr_init(int gles) {
     g_gles = gles;
     static const char *const attribs[] = {"a_pos", "a_uv", "a_col"};
-    g_prog = link(k_vs, k_fs, attribs, 3);
+    static char fs_opaque[4096], fs_atest[4096];
+    snprintf(fs_opaque, sizeof fs_opaque, "%s%s", k_fs_head, k_fs_tail);
+    snprintf(fs_atest, sizeof fs_atest, "%s%s%s", k_fs_head, k_fs_atest, k_fs_tail);
+    g_prog = link(k_vs, fs_opaque, attribs, 3);
+    g_prog_at = link(k_vs, fs_atest, attribs, 3);
     static const char *const pattribs[] = {"a_pos", "a_uv"};
     g_present_prog = link(k_present_vs, k_present_fs, pattribs, 2);
-    if (!g_prog || !g_present_prog) return 0;
-#define LOC(n) U.n = glGetUniformLocation(g_prog, "u_" #n)
-    LOC(tex_on); LOC(func); LOC(rgba); LOC(dbl); LOC(env); LOC(atest); LOC(afunc); LOC(aref); LOC(amask);
-    LOC(srcfix); LOC(fixa); LOC(tex);
+    if (!g_prog || !g_prog_at || !g_present_prog) return 0;
+    Uniforms *us[2] = {&U0, &U1};
+    for (int k = 0; k < 2; k++) {
+        Uniforms *u = us[k];
+        glUseProgram(k ? g_prog_at : g_prog);
+#define LOC(n) u->n = glGetUniformLocation(k ? g_prog_at : g_prog, "u_" #n)
+        LOC(tex_on); LOC(func); LOC(rgba); LOC(dbl); LOC(env); LOC(atest); LOC(afunc); LOC(aref); LOC(amask);
+        LOC(srcfix); LOC(fixa); LOC(tex);
 #undef LOC
+        glUniform1i(u->tex, 0);
+    }
+    glUseProgram(0);
     g_present_u_tex = glGetUniformLocation(g_present_prog, "u_tex");
 
     glGenVertexArrays(1, &g_vao);
@@ -428,7 +443,11 @@ static Fbo *fbo_get(uint32_t fb) {
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
     glGenRenderbuffers(1, &f->depth);
     glBindRenderbuffer(GL_RENDERBUFFER, f->depth);
-    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT24, size, size);
+    // 16-bit depth like the GE: coplanar layers tie as on the PSP, and the
+    // hardware quantizes depth itself, so the fragment shader does not have to
+    // write gl_FragDepth (which disables early-z on mobile GPUs: character
+    // close-ups with overlapping layers dropped frames).
+    glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, size, size);
     glGenFramebuffers(1, &f->fbo);
     glBindFramebuffer(GL_FRAMEBUFFER, f->fbo);
     glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, f->color, 0);
@@ -479,7 +498,7 @@ static void rgb_of(uint32_t c, float *o) {
 
 // Last applied values, to skip redundant GL calls (they are slow in WebGL).
 static struct {
-    GLuint fbo, tex, sampler;
+    GLuint fbo, tex, sampler, prog;
     int scissor[4], depth_test, depth_func, depth_mask, blend, bsrc, bdst, beq, cmask;
     uint32_t blend_color;
     int tex_on, func, rgba, dbl, atest, afunc, aref, amask, srcfix;
@@ -493,6 +512,14 @@ static void apply(const GlrState *st) {
         g_fbo_created = 0;
         S.valid = 0;
     }
+    int atest = !st->clear && st->alpha_test;
+    GLuint prog = atest ? g_prog_at : g_prog;
+    if (!S.valid || S.prog != prog) {
+        glUseProgram(prog);
+        S.prog = prog;
+        S.valid = 0;  // uniform values are per program
+    }
+    U = atest ? &U1 : &U0;
     int size = FB_LOGICAL * g_scale;
     if (!S.valid || S.fbo != f->fbo) {
         glBindFramebuffer(GL_FRAMEBUFFER, f->fbo);
@@ -570,7 +597,7 @@ static void apply(const GlrState *st) {
     GLuint tex = tex_on ? gpu_tex_get(st->tex_serial) : 0;
     if (tex_on && !tex) tex_on = 0;  // never uploaded (should not happen)
 #define SETI(field, val) \
-    if (!S.valid || S.field != (val)) { glUniform1i(U.field, (val)); S.field = (val); }
+    if (!S.valid || S.field != (val)) { glUniform1i(U->field, (val)); S.field = (val); }
     SETI(tex_on, tex_on);
     if (tex_on) {
         SETI(func, st->tex_func);
@@ -579,7 +606,7 @@ static void apply(const GlrState *st) {
         if (!S.valid || S.env != st->env) {
             float c[3];
             rgb_of(st->env, c);
-            glUniform3f(U.env, c[0], c[1], c[2]);
+            glUniform3f(U->env, c[0], c[1], c[2]);
             S.env = st->env;
         }
         if (!S.valid || S.tex != tex) {
@@ -592,12 +619,10 @@ static void apply(const GlrState *st) {
             S.sampler = sm;
         }
     }
-    int atest = !clear && st->alpha_test;
     if (!tex_on && S.tex != g_blank) {
         glBindTexture(GL_TEXTURE_2D, g_blank);
         S.tex = g_blank;
     }
-    SETI(atest, atest);
     if (atest) {
         SETI(afunc, st->at_func);
         SETI(aref, st->at_ref);
@@ -607,7 +632,7 @@ static void apply(const GlrState *st) {
     if (srcfix && (!S.valid || S.fixa != st->fix_a)) {
         float c[3];
         rgb_of(st->fix_a, c);
-        glUniform3f(U.fixa, c[0], c[1], c[2]);
+        glUniform3f(U->fixa, c[0], c[1], c[2]);
         S.fixa = st->fix_a;
     }
 #undef SETI
@@ -650,13 +675,14 @@ void glr_execute(void) {
         o += sizeof *h + h->size;
     }
     glUseProgram(g_prog);
-    glUniform1i(U.tex, 0);
+    glUniform1i(U0.tex, 0);
     glActiveTexture(GL_TEXTURE0);
     glBindVertexArray(g_vao);
     glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
     glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(nv * sizeof(GlrVtx)), g_verts, GL_STREAM_DRAW);
     glEnable(GL_SCISSOR_TEST);
     S.valid = 0;
+    S.prog = g_prog;
     glBindTexture(GL_TEXTURE_2D, g_blank);
 
     // pass 2: run
@@ -731,6 +757,7 @@ void glr_execute(void) {
             glBindBuffer(GL_ARRAY_BUFFER, g_vbo);
             glEnable(GL_SCISSOR_TEST);
             S.valid = 0;
+            S.prog = g_prog;
             break;
         }
         }

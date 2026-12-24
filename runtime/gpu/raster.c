@@ -886,6 +886,7 @@ typedef struct {
 } TexEntry;
 static TexEntry g_tex_cache[TEX_CACHE];
 static uint32_t g_tex_gen = 1;
+static uint32_t g_clut_gen = 1, g_clut_hash_gen, g_clut_hash;  // palette hash, recomputed only after LOADCLUT
 
 void gpu_tex_invalidate(void) { g_tex_gen++; }
 
@@ -981,7 +982,15 @@ static void tex_cache_lookup(TexState *t) {
     uint32_t key_clut = (uint32_t)t->clut_fmt | (uint32_t)t->clut_shift << 4 | (uint32_t)t->clut_mask << 12 |
                         (uint32_t)t->clut_off << 20;
     uint32_t clut_hash = 0;
-    if (t->fmt >= 4 && t->fmt <= 7) clut_hash = (uint32_t)hash_bytes((const uint8_t *)g_ge.clut, sizeof g_ge.clut);
+    if (t->fmt >= 4 && t->fmt <= 7) {
+        // The palette only changes with LOADCLUT; hashing its 1 KB per lookup
+        // was several MB of hashing per frame during character close-ups.
+        if (g_clut_hash_gen != g_clut_gen) {
+            g_clut_hash = (uint32_t)hash_bytes((const uint8_t *)g_ge.clut, sizeof g_ge.clut);
+            g_clut_hash_gen = g_clut_gen;
+        }
+        clut_hash = g_clut_hash;
+    }
     uint32_t slot = (t->addr * 2654435761u ^ key_fmt ^ key_size * 31u) % TEX_CACHE;
     TexEntry *e = &g_tex_cache[slot];
     int same_key = e->pix && e->addr == t->addr && e->key_fmt == key_fmt && e->key_size == key_size &&
@@ -1891,5 +1900,6 @@ void gpu_load_clut(void) {
     uint32_t bytes = (R(GE_LOADCLUT) & 0x3F) * 32;
     if (bytes > sizeof g_ge.clut) bytes = sizeof g_ge.clut;
     memcpy(g_ge.clut, host(addr), bytes);
+    g_clut_gen++;
     texrep_clut_loaded(bytes);
 }
