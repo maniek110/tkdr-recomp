@@ -110,7 +110,7 @@ Then launch **tkdr**. Logs go to logcat: `adb logcat -s tkdr SDL`.
   (`third_party/ffmpeg/android-<abi>/`).
 - The upstream build (`tools/build.sh --native/--web`) is unchanged.
 
-## Ad-hoc networking (branch `adhoc-net`)
+## Ad-hoc networking
 
 The PSP ad-hoc stack (`sceNetAdhocctl`, `sceNetAdhocMatching`, PDP/PTP) is
 emulated in `runtime/hle/net.c` on top of a tiny UDP relay
