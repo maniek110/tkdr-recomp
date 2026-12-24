@@ -110,9 +110,9 @@ Then launch **tkdr**. Logs go to logcat: `adb logcat -s tkdr SDL`.
   (`third_party/ffmpeg/android-<abi>/`).
 - The upstream build (`tools/build.sh --native/--web`) is unchanged.
 
-## Ad-hoc networking (work in progress, branch `adhoc-net`)
+## Ad-hoc networking (branch `adhoc-net`)
 
-The PSP ad-hoc stack (`sceNetAdhocctl`, `sceNetAdhocMatching`, PDP/PTP) is being
+The PSP ad-hoc stack (`sceNetAdhocctl`, `sceNetAdhocMatching`, PDP/PTP) is
 emulated in `runtime/hle/net.c` on top of a tiny UDP relay
 (`tools/adhoc_relay.py`) that groups clients by the game's ad-hoc group name and
 forwards their datagrams (no game data is stored; only packets in memory).
@@ -130,6 +130,11 @@ and point each game at it with a file `tkdr-net.cfg` next to `image.bin`
 relay=<relay host>:<port>
 ```
 
-Status: group join / peer list, the matching HELLO exchange (opponents appear in
-one's Battle Lobby) and the challenge / accept handshake are implemented; the
-in-match data channel (PDP/PTP sockets) is not implemented yet.
+Status: the complete flow works between two clients on the same relay: Battle
+Lobby group join and peer list, matching HELLO / challenge / accept, the PTP
+lobby negotiation, the game's own ad-hoc group switch for the match, and the
+PDP in-match channel (character select, stage select and a synchronized,
+playable fight). The two Android emulator instances are very slow with software
+rendering, so the fight itself runs at a low frame rate there; real devices are
+much faster. Set `debug=1` in `tkdr-net.cfg` (on its own line) to log the lobby
+state machine and PTP/Matching traffic to logcat.

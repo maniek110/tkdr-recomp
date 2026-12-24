@@ -281,6 +281,48 @@ typedef struct {
 static Matching g_match[2];
 static int g_next_match_id = 1;
 
+// ---------------------------------------------------------------- diagnostics
+// tkdr-net.cfg: debug=1 dumps the game's lobby/peer state machine whenever it changes.
+static int g_dbg = -1;
+#define LOBBY_GLOBAL 0x08b812e4u  // 0x08b80000 + 4836 (decimal) in the game's callback
+static int dbg_on(void) {
+    if (g_dbg < 0) g_dbg = net_cfg_int("debug", 0);
+    return g_dbg;
+}
+
+static void dbg_lobby(const char *why) {
+    if (!dbg_on()) return;
+    uint32_t L = mem_r32(LOBBY_GLOBAL);
+    if (L < 0x08000000u) {
+        fprintf(stderr, "net: dbg[%s] lobby ptr %08X\n", why, L);
+        return;
+    }
+    int nslots = (int)mem_r32(L);
+    if (nslots < 0 || nslots > 16) nslots = 16;
+    fprintf(stderr, "net: dbg[%s] L=%08X n=%d act=%d selfst=%d l14228=%d l14232=%d l14236=%d l14244=%d cd=%d t=%d f17328=%d\n",
+            why, L, (int)mem_r32(L), (int)mem_r32(L + 4), (int)mem_r32(L + 8), (int)mem_r32(L + 14228),
+            (int)mem_r32(L + 14232), (int)mem_r8(L + 14236), (int)mem_r32(L + 14244), (int)mem_r32(L + 14248),
+            (int)mem_r32(L + 14252), (int)mem_r8(L + 17328));
+    for (int i = 0; i < nslots; i++) {
+        uint32_t e = L + (uint32_t)i * 888u + 8u;
+        if (!mem_r32(e + 876)) continue;
+        fprintf(stderr, "net:   slot%d peer=%08X st=%d f4=%d f12=%d mac=%02X:%02X:%02X:%02X:%02X:%02X p732=%d p736=%d p738=%d\n",
+                i, e, (int)mem_r32(e), (int)mem_r32(e + 4), (int)mem_r32(e + 12), mem_r8(e + 868), mem_r8(e + 869),
+                mem_r8(e + 870), mem_r8(e + 871), mem_r8(e + 872), mem_r8(e + 873), (int)mem_r32(e + 732),
+                (int)mem_r16(e + 736), (int)mem_r16(e + 738));
+    }
+    int np = (int)mem_r32(L + 17288), cap = (int)mem_r32(L + 17292);
+    fprintf(stderr, "net:   pool n=%d cap=%d", np, cap);
+    for (int i = 0; i < np && i < 4; i++) {
+        uint32_t e = mem_r32(L + 17280u + (uint32_t)i * 4u);
+        if (e < 0x08000000u) continue;
+        uint32_t p = mem_r32(e + 1484u);
+        fprintf(stderr, " e%d=%08X->peer %08X(st=%d f12=%d)", i, e, p, p >= 0x08000000u ? (int)mem_r32(p) : -1,
+                p >= 0x08000000u ? (int)mem_r32(p + 12) : -1);
+    }
+    fprintf(stderr, "\n");
+}
+
 static Matching *match_by_id(int id) {
     for (int i = 0; i < 2; i++)
         if (g_match[i].used && g_match[i].id == id) return &g_match[i];
@@ -319,14 +361,62 @@ static void match_send(Matching *m, const uint8_t *dst, uint8_t type, const uint
     relay_send_data(g_group, dst, buf, 8 + optlen);
 }
 
+// Matching callbacks are delivered from the matching library's own thread on a
+// PSP, never synchronously inside SelectTarget/CancelTarget. Deliver them a few
+// milliseconds later so the game finishes the state change it does right after
+// the API call (the accepter sets its own state to 7 after SelectTarget returns,
+// and the ESTABLISHED callback then moves it to 10).
+#define MEVQ 64
+#define MEV_DELAY_MS 120
+typedef struct {
+    Matching *m;
+    int id;
+    int event;
+    uint8_t mac[6];
+    int optlen;
+    uint8_t opt[CB_SLOT_SIZE - 8];
+    uint64_t due_ms;
+} PendingMatchEvent;
+static PendingMatchEvent g_mevq[MEVQ];
+static int g_mevq_head, g_mevq_n;
+
 static void match_event(Matching *m, int event, const uint8_t *mac, const uint8_t *opt, int optlen) {
     if (!m->callback) return;
-    if (optlen > CB_SLOT_SIZE - 8) optlen = CB_SLOT_SIZE - 8;
-    uint32_t macptr = 0;
-    uint32_t optptr = cb_alloc(mac, opt, optlen, &macptr);
-    fprintf(stderr, "net: matching %d event %d mac %02X:%02X:%02X:%02X:%02X:%02X optlen %d\n", m->id, event,
-            mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], optlen);
-    hle_queue_callback_sched(m->callback, (uint32_t)m->id, (uint32_t)event, macptr, (uint32_t)optlen, optptr);
+    if (g_mevq_n >= MEVQ) {
+        fprintf(stderr, "net: matching event queue full, dropping event %d\n", event);
+        return;
+    }
+    if (optlen > (int)sizeof g_mevq[0].opt) optlen = (int)sizeof g_mevq[0].opt;
+    int slot = (g_mevq_head + g_mevq_n) % MEVQ;
+    PendingMatchEvent *e = &g_mevq[slot];
+    e->m = m;
+    e->id = m->id;
+    e->event = event;
+    memcpy(e->mac, mac, 6);
+    e->optlen = optlen;
+    if (opt && optlen > 0) memcpy(e->opt, opt, (size_t)optlen);
+    e->due_ms = now_ms() + MEV_DELAY_MS;
+    g_mevq_n++;
+}
+
+static void match_deliver_due(uint64_t now) {
+    while (g_mevq_n > 0) {
+        PendingMatchEvent *e = &g_mevq[g_mevq_head];
+        if (now < e->due_ms) break;
+        if (!e->m->used || e->m->id != e->id || !e->m->callback) {
+            g_mevq_head = (g_mevq_head + 1) % MEVQ;
+            g_mevq_n--;
+            continue;
+        }
+        uint32_t macptr = 0;
+        uint32_t optptr = cb_alloc(e->mac, e->optlen ? e->opt : NULL, e->optlen, &macptr);
+        fprintf(stderr, "net: matching %d event %d mac %02X:%02X:%02X:%02X:%02X:%02X optlen %d\n", e->m->id,
+                e->event, e->mac[0], e->mac[1], e->mac[2], e->mac[3], e->mac[4], e->mac[5], e->optlen);
+        hle_queue_callback_sched(e->m->callback, (uint32_t)e->m->id, (uint32_t)e->event, macptr,
+                                 (uint32_t)e->optlen, optptr);
+        g_mevq_head = (g_mevq_head + 1) % MEVQ;
+        g_mevq_n--;
+    }
 }
 
 // d points at the matching packet: [type][optlen u16][opt...]
@@ -352,12 +442,24 @@ static void match_on_packet(const uint8_t *src, int port, const uint8_t *d, int 
         break;
     case MP_REQUEST:  // JOIN: they want to play us -> EVENT_REQUEST(2)
         if (p) p->got_request = 1;
+        if (dbg_on()) {
+            fprintf(stderr, "net: JOIN optlen=%d opt=", optlen);
+            for (int i = 0; i < optlen && i < 16; i++) fprintf(stderr, "%02X", opt[i]);
+            fprintf(stderr, "\n");
+            dbg_lobby("on JOIN");
+        }
         match_event(m, 2, src, opt, optlen);
         break;
     case MP_ACCEPT:   // they accepted our request -> EVENT_ACCEPT(6), then EVENT_ESTABLISHED(7)
         if (p) {
             p->we_requested = 0;
             p->established = 1;
+        }
+        if (dbg_on()) {
+            fprintf(stderr, "net: ACCEPT optlen=%d opt=", optlen);
+            for (int i = 0; i < optlen && i < 16; i++) fprintf(stderr, "%02X", opt[i]);
+            fprintf(stderr, "\n");
+            dbg_lobby("on ACCEPT");
         }
         match_event(m, 6, src, opt, optlen);
         match_event(m, 7, src, NULL, 0);
@@ -430,6 +532,23 @@ void net_poll_events(void) {
     }
     net_drain_socket();
     ptp_tick(now);
+    match_deliver_due(now);
+    if (dbg_on()) {
+        static uint32_t last[8];
+        static uint64_t last_ms;
+        uint32_t L = mem_r32(LOBBY_GLOBAL);
+        uint32_t cur[8] = {L, L >= 0x08000000u ? mem_r32(L + 8) : 0, L >= 0x08000000u ? mem_r32(L + 14228) : 0,
+                           L >= 0x08000000u ? mem_r32(L + 14248) : 0, L >= 0x08000000u ? mem_r32(L + 14244) : 0,
+                           L >= 0x08000000u ? mem_r32(L + 14252) : 0, L >= 0x08000000u ? mem_r8(L + 17328) : 0,
+                           L >= 0x08000000u ? mem_r32(L + 896) : 0, L >= 0x08000000u ? mem_r32(L + 896 + 876) : 0};
+        if ((memcmp(cur, last, sizeof cur) != 0 && now >= last_ms + 40) || now >= last_ms + 1000) {
+            memcpy(last, cur, sizeof cur);
+            last_ms = now;
+            fprintf(stderr, "net: dbgpoll L=%08X direct=%08X self=%d cd=%d\n", L, mem_r32(0x08b7ccb0u),
+                    L >= 0x08000000u ? (int)mem_r32(L + 8) : -1, L >= 0x08000000u ? (int)mem_r32(L + 14248) : -1);
+            dbg_lobby("poll");
+        }
+    }
     // connect timeout
     if (g_ctl_state == CTL_CONNECTING && now > g_connect_deadline_ms) {
         fprintf(stderr, "net: adhocctl connect to group %.8s timed out (no relay)\n", (const char *)g_group);
@@ -494,8 +613,9 @@ void sceNetAdhocTerm(Ctx *c) { netlog("sceNetAdhocTerm", c); RET(0); }
 #define ADHOC_ERR_TIMEOUT 0x80410715u
 #define ADHOC_F_NONBLOCK 0x0001
 
-// 5th..8th HLE arguments live on the guest stack at [sp + 4*n]
-#define SARG(n) mem_r32(c->r[29] + 4 * (n))
+// The recompiler's HLE call wrappers pass the 5th+ arguments in r8..r11
+// (see the generated wrappers for the PTP/PDP imports), not on the stack.
+#define SARG(n) ARG(4 + (n))
 
 // channel payload: [ch][srcport u16][dstport u16][body...]
 static void chan_send(const uint8_t *dst, uint8_t ch, uint16_t sport, uint16_t dport, const uint8_t *body,
@@ -644,7 +764,7 @@ void sceNetAdhocPdpRecv(Ctx *c) {
 #define PTP_SBUF 16384
 #define PTP_RBUF 32768
 #define PTP_MSS 1000
-enum { PTP_UNUSED = 0, PTP_LISTEN = 1, PTP_SYN_SENT = 2, PTP_SYN_RCVD = 3, PTP_ESTABLISHED = 4 };
+enum { PTP_UNUSED = 0, PTP_LISTEN = 1, PTP_SYN_SENT = 2, PTP_SYN_RCVD = 3, PTP_ESTABLISHED = 4, PTP_CLOSED = 5 };
 enum { PTPT_SYN = 1, PTPT_SYNACK = 2, PTPT_ACK = 3, PTPT_DATA = 4, PTPT_FIN = 5 };
 
 typedef struct {
@@ -768,6 +888,7 @@ static void ptp_on_packet(const uint8_t *src, uint16_t sport, uint16_t dport, co
     const uint8_t *data = d + 12;
     int dlen = len - 12;
     uint64_t now = now_ms();
+    if (dbg_on()) fprintf(stderr, "net:   PtpRX type=%d sport=%u dport=%u seq=%u ack=%u dlen=%d\n", type, sport, dport, seq, ack, dlen);
 
     if (type == PTPT_SYN) {
         // find the listening socket bound to dport
@@ -809,7 +930,19 @@ static void ptp_on_packet(const uint8_t *src, uint16_t sport, uint16_t dport, co
     }
     if (type == PTPT_FIN) {
         ptp_send_ack(s);
-        ptp_free(s);
+        // Keep the socket until the game reads whatever is still buffered or
+        // closes it; dropping it here loses data that arrived just before FIN.
+        s->state = PTP_CLOSED;
+        s->sck = 0;
+        if (s->listener >= 0 && s->listener < PTP_MAX) {
+            PtpSock *l = &g_ptp[s->listener];
+            for (int i = 0; i < l->npending; i++)
+                if (l->pending[i] == (int)(s - g_ptp)) {
+                    memmove(&l->pending[i], &l->pending[i + 1], sizeof l->pending[0] * (size_t)(l->npending - i - 1));
+                    l->npending--;
+                    break;
+                }
+        }
         return;
     }
     if (type == PTPT_ACK || type == PTPT_DATA) {
@@ -903,6 +1036,7 @@ void sceNetAdhocPtpOpen(Ctx *c) {
         RET(ADHOC_ERR_TIMEOUT);
         return;
     }
+    if (dbg_on()) fprintf(stderr, "net:   PtpOpen -> id=%d lport=%u pport=%u\n", idx + 1, s->lport, s->pport);
     RET((uint32_t)(idx + 1));
 }
 void sceNetAdhocPtpListen(Ctx *c) {
@@ -1019,6 +1153,11 @@ void sceNetAdhocPtpSend(Ctx *c) {
         return;
     }
     int want = lenptr ? (int)mem_r32(lenptr) : 0;
+    if (dbg_on()) {
+        fprintf(stderr, "net:   PtpSend id=%d want=%d flag=%d data=", id, want, flag);
+        for (int i = 0; data && i < want && i < 48; i++) fprintf(stderr, "%02X", mem_r8(data + (uint32_t)i));
+        fprintf(stderr, "\n");
+    }
     if (want < 0 || (want > 0 && !data)) {
         RET(ADHOC_ERR_INVALID_DATALEN);
         return;
@@ -1035,6 +1174,7 @@ void sceNetAdhocPtpSend(Ctx *c) {
         if (n > 0) {
             memcpy(s->sbuf + s->sck, host(data + (uint32_t)done), (size_t)n);
             s->sck += n;
+            s->sseq += (uint32_t)n;  // new bytes get the next sequence numbers
             done += n;
             ptp_send_unacked(s);
         }
@@ -1045,6 +1185,7 @@ void sceNetAdhocPtpSend(Ctx *c) {
         thread_delay(c, 1000, 0);
     }
     if (lenptr) mem_w32(lenptr, (uint32_t)done);
+    if (dbg_on()) fprintf(stderr, "net:   PtpSend id=%d done=%d/%d ret=%d\n", id, done, want, done > 0 ? 0 : (int)ADHOC_ERR_WOULD_BLOCK);
     RET(done > 0 ? 0 : ADHOC_ERR_WOULD_BLOCK);
 }
 void sceNetAdhocPtpRecv(Ctx *c) {
@@ -1061,7 +1202,7 @@ void sceNetAdhocPtpRecv(Ctx *c) {
         RET(ADHOC_ERR_INVALID_SOCKET_ID);
         return;
     }
-    if (s->state != PTP_ESTABLISHED) {
+    if (s->state != PTP_ESTABLISHED && s->state != PTP_CLOSED) {
         RET(ADHOC_ERR_NOT_CONNECTED);
         return;
     }
@@ -1074,10 +1215,20 @@ void sceNetAdhocPtpRecv(Ctx *c) {
             memmove(s->rbuf, s->rbuf + n, (size_t)(s->rlen - n));
             s->rlen -= n;
             if (lenptr) mem_w32(lenptr, (uint32_t)n);
+            if (dbg_on()) {
+                fprintf(stderr, "net:   PtpRecv id=%d n=%d data=", id, n);
+                for (int i = 0; i < n && i < 48; i++) fprintf(stderr, "%02X", mem_r8(data + (uint32_t)i));
+                fprintf(stderr, "\n");
+            }
             RET(0);
             return;
         }
         if (flag & ADHOC_F_NONBLOCK) {
+            static uint64_t last_wb;
+            if (dbg_on() && now_ms() >= last_wb + 500) {
+                last_wb = now_ms();
+                fprintf(stderr, "net:   PtpRecv id=%d would block (state=%d)\n", id, s->state);
+            }
             RET(ADHOC_ERR_WOULD_BLOCK);
             return;
         }
@@ -1150,7 +1301,11 @@ void sceNetAdhocctlInit(Ctx *c) {
 }
 void sceNetAdhocctlTerm(Ctx *c) { netlog("sceNetAdhocctlTerm", c); g_group_active = 0; RET(0); }
 void sceNetAdhocctlGetState(Ctx *c) {
-    netlog("sceNetAdhocctlGetState", c);
+    static uint64_t last_log;
+    if (now_ms() >= last_log + 2000) {
+        last_log = now_ms();
+        netlog("sceNetAdhocctlGetState", c);
+    }
     if (ARG(0)) mem_w32(ARG(0), (uint32_t)g_ctl_state);
     RET(0);
 }
@@ -1196,6 +1351,21 @@ void sceNetAdhocctlGetPeerInfo(Ctx *c) {
     uint32_t size = ARG(1), out = ARG(2);
     CtlPeer *p = mac ? peer_find(mac) : NULL;
     if (!p || !out || size < 148) {
+        if (dbg_on()) {
+            static uint64_t last_nf;
+            if (now_ms() >= last_nf + 1000) {
+                last_nf = now_ms();
+                fprintf(stderr, "net: GetPeerInfo miss mac=%02X:%02X:%02X:%02X:%02X:%02X out=%08X size=%u; have",
+                        mac ? mac[0] : 0, mac ? mac[1] : 0, mac ? mac[2] : 0, mac ? mac[3] : 0, mac ? mac[4] : 0,
+                        mac ? mac[5] : 0, out, size);
+                for (int i = 0; i < 16; i++)
+                    if (g_peers[i].used)
+                        fprintf(stderr, " %02X:%02X:%02X:%02X:%02X:%02X", g_peers[i].mac[0], g_peers[i].mac[1],
+                                g_peers[i].mac[2], g_peers[i].mac[3], g_peers[i].mac[4], g_peers[i].mac[5]);
+                fprintf(stderr, " my=%02X:%02X:%02X:%02X:%02X:%02X\n", g_my_mac[0], g_my_mac[1], g_my_mac[2],
+                        g_my_mac[3], g_my_mac[4], g_my_mac[5]);
+            }
+        }
         RET(0x80410715u);  // not found
         return;
     }
@@ -1203,7 +1373,14 @@ void sceNetAdhocctlGetPeerInfo(Ctx *c) {
     mem_w32(out, 0);
     memcpy(host(out + 4), p->nick, strlen(p->nick) + 1);
     memcpy(host(out + 132), p->mac, 6);
-    mem_w32(out + 144, p->timestamp);
+    // This is the 152-byte SceNetAdhocctlPeerInfo layout the game polls every frame:
+    // padding u16 at 138, flags u32 at 140, then a 64-bit receive timestamp at 144.
+    // The game treats an unchanged timestamp as "peer silent for 180 frames" and
+    // deletes the lobby entry, so it must move forward like the PSP's clock.
+    mem_w32(out + 140, 0x0400);
+    uint64_t t = hle_time_us();
+    mem_w32(out + 144, (uint32_t)t);
+    mem_w32(out + 148, (uint32_t)(t >> 32));
     RET(0);
 }
 
@@ -1214,6 +1391,15 @@ void sceNetAdhocMatchingTerm(Ctx *c) {
     netlog("sceNetAdhocMatchingTerm", c);
     memset(g_match, 0, sizeof g_match);
     g_next_match_id = 1;
+    // The game tears the matching session down when the lobby handshake has
+    // succeeded, then waits for adhocctl to report DISCONNECTED before it
+    // reconnects to the match's own group. Follow the PSP flow and leave the
+    // lobby group once the matching context is gone.
+    if (g_ctl_state == CTL_CONNECTED) {
+        g_ctl_state = CTL_DISCONNECTED;
+        g_group_active = 0;
+        ctl_event(2);
+    }
     RET(0);
 }
 void sceNetAdhocMatchingCreate(Ctx *c) {
@@ -1279,7 +1465,13 @@ void sceNetAdhocMatchingSelectTarget(Ctx *c) {
     int optlen = (int)ARG(2);
     const uint8_t *opt = ARG(3) ? (const uint8_t *)host(ARG(3)) : NULL;
     if (!m || !mac) { RET(0x80410704u); return; }
-    if (optlen >= 4 && opt) fprintf(stderr, "net: SelectTarget %02X:%02X:%02X:%02X:%02X:%02X optlen %d opt[0]=%d byte4=%d\n", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], optlen, (int)(opt[0] | (opt[1] << 8) | (opt[2] << 16) | (opt[3] << 24)), optlen > 4 ? opt[4] : -1);
+    if (optlen >= 4 && opt) {
+        fprintf(stderr, "net: SelectTarget %02X:%02X:%02X:%02X:%02X:%02X optlen %d opt=", mac[0], mac[1], mac[2], mac[3],
+                mac[4], mac[5], optlen);
+        for (int i = 0; i < optlen && i < 16; i++) fprintf(stderr, "%02X", opt[i]);
+        fprintf(stderr, "\n");
+    }
+    if (dbg_on()) dbg_lobby("SelectTarget");
     MPeer *p = match_peer(m, mac, 1);
     if (!p) { RET(0x80410714u); return; }
     if (p->got_request && !p->established) {
