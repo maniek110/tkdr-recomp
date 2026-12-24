@@ -39,13 +39,16 @@ ANDROID_NDK_ROOT=/path/to/ndk/27.2.12479018 sh tools/build_ffmpeg_android.sh
 
 # 2. the APK (both ABIs; or add -Pabi=arm64-v8a for phone only)
 cd android && gradle assembleDebug
-# -> android/app/build/outputs/apk/debug/app-debug.apk
+# -> android/app/build/outputs/apk/debug/TKDR_Android_0.3.0.apk
 ```
+
+The APK is named `TKDR_Android_<versionName>.apk`, using the `versionName` from
+`android/app/build.gradle` (shown here with version `0.3.0`).
 
 ## Install
 
 ```sh
-adb install -r android/app/build/outputs/apk/debug/app-debug.apk
+adb install -r android/app/build/outputs/apk/debug/TKDR_Android_0.3.0.apk
 ```
 
 ### Game data files on the device

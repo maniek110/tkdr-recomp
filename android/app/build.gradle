@@ -58,3 +58,12 @@ android {
         }
     }
 }
+
+// Release artifacts are named after the app version instead of app-debug.apk.
+androidComponents {
+    onVariants(selector().all()) { variant ->
+        variant.outputs.forEach { output ->
+            output.outputFileName.set("TKDR_Android_${output.versionName.get()}.apk")
+        }
+    }
+}
